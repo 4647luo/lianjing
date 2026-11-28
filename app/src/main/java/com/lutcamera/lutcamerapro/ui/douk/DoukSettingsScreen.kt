@@ -306,6 +306,8 @@ fun DoukSettingsScreen(state: DoukState) {
     var uiContrast by remember { mutableFloatStateOf(DoukPrefs.uiContrast) }
     var previewOnCapture by remember { mutableStateOf(DoukPrefs.capturePreview) }
     var photoPath by remember { mutableStateOf(DoukPrefs.cameraPhotoPath) }
+    var showPhotoSheet by remember { mutableStateOf(false) }
+    var showPhotoDelete by remember { mutableStateOf(false) }
     var lutCount by remember { mutableStateOf(0) }
     var lutBytes by remember { mutableStateOf(0L) }
     var filterFiles by remember { mutableStateOf(listOf<String>()) }
@@ -1839,8 +1841,8 @@ fun DoukSettingsScreen(state: DoukState) {
             SectionTitle("设备")
             SettingCard {
                 SettingSwitchRow(
-                    title = "自动连接已连接过的设备",
-                    subtitle = "没有连接时，自动重连上次的相机",
+                    title = "自动连接",
+                    subtitle = "未连接时重连上次相机",
                     checked = autoConnect,
                     onCheckedChange = {
                         autoConnect = it
@@ -1849,8 +1851,8 @@ fun DoukSettingsScreen(state: DoukState) {
                 )
                 SettingDivider()
                 SettingRow(
-                    title = "已连接过的设备",
-                    subtitle = if (known.isEmpty()) "还没有连接记录" else "共 ${known.size} 台，点开可连接或删除",
+                    title = "已连设备",
+                    subtitle = if (known.isEmpty()) "暂无连接记录" else "共 ${known.size} 台，可连接或删除",
                     onClick = {
                         known = DoukPrefs.knownDevices()
                         subPage = "known"
@@ -1858,8 +1860,8 @@ fun DoukSettingsScreen(state: DoukState) {
                 )
                 SettingDivider()
                 SettingSwitchRow(
-                    title = "设备页显示「添加设备」按钮",
-                    subtitle = "关闭后只留顶部 + 与搜索",
+                    title = "添加入口",
+                    subtitle = "设备页是否显示添加按钮",
                     checked = showAddButton,
                     onCheckedChange = {
                         showAddButton = it
@@ -1869,9 +1871,9 @@ fun DoukSettingsScreen(state: DoukState) {
                 )
                 SettingDivider()
                 SettingRow(
-                    title = "蓝牙",
+                    title = "蓝牙记录",
                     subtitle = buildString {
-                        append(if (bleKnown.isEmpty()) "还没有蓝牙连接记录" else "连接过 ${bleKnown.size} 台")
+                        append(if (bleKnown.isEmpty()) "暂无蓝牙记录" else "连接过 ${bleKnown.size} 台")
                         if (bleDefault.isNotBlank()) append(" · 默认 $bleDefault")
                     },
                     onClick = {
@@ -1887,23 +1889,23 @@ fun DoukSettingsScreen(state: DoukState) {
             SettingCard {
                 SettingRow(
                     title = "自动下载",
-                    subtitle = "新拍的照片和视频自动回传手机",
+                    subtitle = "新照片自动回传手机",
                     value = if (autoDl) "已开启" else "已关闭"
                 ) { downloadPage = "auto" }
                 SettingDivider()
                 SettingRow(
-                    title = "下载保护文件",
-                    subtitle = "导入相机里锁定的照片和视频",
+                    title = "保护文件",
+                    subtitle = "导入相机里锁定的文件",
                     value = if (lockedOnly) "已开启" else "已关闭"
                 ) { downloadPage = "locked" }
                 SettingDivider()
                 SettingRow(
-                    title = "从相机下载的格式",
-                    subtitle = "图库保存时只下载选中格式",
+                    title = "下载格式",
+                    subtitle = "按所选格式从相机下载",
                     value = saveFormat
                 ) {
                     pick = ValuePick(
-                        "从相机下载的格式",
+                        "下载格式",
                         listOf("JPG", "RAW", "JPG + RAW", "全部格式"),
                         DoukPrefs.saveFormat
                     ) { v -> saveFormat = v; DoukPrefs.saveFormat = v }
@@ -1917,14 +1919,14 @@ fun DoukSettingsScreen(state: DoukState) {
             SettingCard {
                 // 顺序：资源 → 相机预加载 → 图像编辑 → 默认打开 → 打开图库加载全部
                 SettingRow(
-                    "资源",
-                    if (lutCount == 0) "LUT、滤镜与图片预设" else "已导入 $lutCount 个（${DoukPrefs.readableSize(lutBytes)}）",
+                    "资源管理",
+                    if (lutCount == 0) "LUT、滤镜与预设" else "已导入 $lutCount 个（${DoukPrefs.readableSize(lutBytes)}）",
                     null
                 ) { subPage = "resources" }
                 SettingDivider()
                 SettingSwitchRow(
-                    title = "相机内图片预加载",
-                    subtitle = "后台预读最新照片，图库打开即看",
+                    title = "相机预读",
+                    subtitle = "后台预读，打开即看",
                     checked = galleryPreload,
                     onCheckedChange = {
                         galleryPreload = it
@@ -1933,12 +1935,12 @@ fun DoukSettingsScreen(state: DoukState) {
                 )
                 SettingDivider()
                 SettingRow(
-                    "图片默认导出格式",
-                    "选了就导出不再问；不选每次导出时再挑",
+                    "导出格式",
+                    "不选则每次询问",
                     DoukPrefs.defaultExportFormat.ifBlank { "每次选择" }
                 ) {
                     pick = ValuePick(
-                        "图片默认导出格式",
+                        "导出格式",
                         listOf("每次选择", "JPG", "PNG"),
                         DoukPrefs.defaultExportFormat.ifBlank { "每次选择" }
                     ) { v ->
@@ -1947,12 +1949,12 @@ fun DoukSettingsScreen(state: DoukState) {
                 }
                 SettingDivider()
                 SettingRow(
-                    "编辑默认格式",
-                    "同一张有 JPG+RAW 时，编辑默认用哪种",
+                    "编辑格式",
+                    "JPG+RAW 时编辑用哪种",
                     DoukPrefs.defaultEditFormat.ifBlank { "每次选择" }
                 ) {
                     pick = ValuePick(
-                        "编辑默认格式",
+                        "编辑格式",
                         listOf("每次选择", "JPG", "HEIC", "RAW"),
                         DoukPrefs.defaultEditFormat.ifBlank { "每次选择" }
                     ) { v ->
@@ -1960,17 +1962,17 @@ fun DoukSettingsScreen(state: DoukState) {
                     }
                 }
                 SettingDivider()
-                SettingRow("图像编辑", "导出格式、质量与预览", null) {
+                SettingRow("图像编辑", "导出质量与预览", null) {
                     subPage = "editor"
                 }
                 SettingDivider()
                 SettingRow(
                     "默认打开",
-                    "进图库先显示哪一类",
+                    "进图库先看哪一类",
                     galleryDefault
                 ) {
                     pick = ValuePick(
-                        "图库默认打开",
+                        "默认打开",
                         listOf("相机内", "应用内", "手机内"),
                         galleryDefault
                     ) { v ->
@@ -1980,8 +1982,8 @@ fun DoukSettingsScreen(state: DoukState) {
                 }
                 SettingDivider()
                 SettingSwitchRow(
-                    title = "打开图库加载全部图片",
-                    subtitle = "关闭时先显示最新一批，下滑再加载",
+                    title = "全部加载",
+                    subtitle = "关闭则先载最新一批",
                     checked = galleryLoadAll,
                     onCheckedChange = {
                         galleryLoadAll = it
@@ -1995,13 +1997,13 @@ fun DoukSettingsScreen(state: DoukState) {
             Spacer(modifier = Modifier.height(18.dp))
             SectionTitle("通用")
             SettingCard {
-                SettingRow("GPS 数据导入", gpsSummary(DoukPrefs.gpsAttachImport, DoukPrefs.gpsAttachBle), null) {
+                SettingRow("GPS 导入", gpsSummary(DoukPrefs.gpsAttachImport, DoukPrefs.gpsAttachBle), null) {
                     subPage = "gps"
                 }
                 SettingDivider()
                 SettingSwitchRow(
-                    title = "拍摄后快速预览",
-                    subtitle = "拍完一张就把成片显示在应用里",
+                    title = "快速预览",
+                    subtitle = "拍完立刻显示成片",
                     checked = previewOnCapture,
                     onCheckedChange = {
                         previewOnCapture = it
@@ -2010,34 +2012,81 @@ fun DoukSettingsScreen(state: DoukState) {
                 )
                 SettingDivider()
                 SettingRow(
-                    title = "设备页更换图片",
-                    subtitle = if (photoPath.isBlank()) "从相册选一张做设备页图片" else "已设置，点这里更换",
-                    onClick = { photoPicker.launch("image/*") }
+                    title = "设备图片",
+                    subtitle = if (photoPath.isBlank()) "点按选择设备页配图" else "点按可更换或删除",
+                    onClick = { showPhotoSheet = true }
                 )
                 SettingDivider()
                 SettingRow("外观设置", "$themeColor · $darkMode", null) { subPage = "appearance" }
                 SettingDivider()
                 SettingRow(
                     title = "后台保活",
-                    subtitle = "连接时保持后台运行",
+                    subtitle = "连接时保持运行",
                     value = if (DoukBleKeepAliveService.isBatteryOptimizationIgnored(context)) "无限制" else "去设置"
                 ) {
                     DoukBleKeepAliveService.requestIgnoreBatteryOptimizations(context)
                 }
                 SettingDivider()
-                SettingRow("储存", "查看占用，导入导出预设", null) {
+                SettingRow("储存空间", "查看占用与预设", null) {
                     subPage = "storage"
                 }
                 SettingDivider()
-                SettingRow("语言 / Language", "中文 / English", language) { subPage = "language" }            }
+                SettingRow("语言设置", "中文 / English", language) { subPage = "language" }            }
+
+            // 设备图片：点开这一行先给出「选择图片 / 删除图片」两个动作
+            if (showPhotoSheet) {
+                AlertDialog(
+                    onDismissRequest = { showPhotoSheet = false },
+                    title = { Text("设备图片") },
+                    text = {
+                        Column {
+                            PhotoSheetAction("选择图片", DoukColors.accent) {
+                                showPhotoSheet = false
+                                photoPicker.launch("image/*")
+                            }
+                            if (photoPath.isNotBlank()) {
+                                PhotoSheetAction("删除图片", DoukColors.danger) {
+                                    showPhotoSheet = false
+                                    showPhotoDelete = true
+                                }
+                            }
+                        }
+                    },
+                    confirmButton = {
+                        TextButton(onClick = { showPhotoSheet = false }) { Text("取消") }
+                    }
+                )
+            }
+
+            // 删除设备页图片：二次确认后再清文件与偏好，设备页立即回到默认占位
+            if (showPhotoDelete) {
+                AlertDialog(
+                    onDismissRequest = { showPhotoDelete = false },
+                    title = { Text("删除设备页图片") },
+                    text = { Text("删除后设备页会回到默认的相机占位图，之后仍可从相册重新选一张。") },
+                    confirmButton = {
+                        TextButton(onClick = {
+                            showPhotoDelete = false
+                            runCatching { File(context.filesDir, "camera-photo.jpg").delete() }
+                            DoukPrefs.cameraPhotoPath = ""
+                            photoPath = ""
+                            state.photoVersion++
+                            Toast.makeText(context, "已删除设备页图片", Toast.LENGTH_SHORT).show()
+                        }) { Text("删除", color = DoukColors.danger) }
+                    },
+                    dismissButton = {
+                        TextButton(onClick = { showPhotoDelete = false }) { Text("取消") }
+                    }
+                )
+            }
 
             // ========== 控制面板 ==========
             Spacer(modifier = Modifier.height(18.dp))
-            SectionTitle("控制面板")
+            SectionTitle("控制")
             SettingCard {
                 SettingRow(
-                    title = "参数排列顺序",
-                    subtitle = "长按拖动排序，可隐藏功能",
+                    title = "参数顺序",
+                    subtitle = "长按拖动，可隐藏",
                     onClick = { subPage = "sort" }
                 )
             }
@@ -3309,6 +3358,20 @@ private fun AboutPanel(
             }
             Spacer(modifier = Modifier.height(30.dp))
         }
+    }
+}
+
+/** 「设备图片」弹窗里的一个动作行：整行可点，文字带颜色 */
+@Composable
+private fun PhotoSheetAction(label: String, tint: Color, onClick: () -> Unit) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+            .padding(vertical = 14.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(label, fontSize = 15.sp, fontWeight = FontWeight.Medium, color = tint)
     }
 }
 

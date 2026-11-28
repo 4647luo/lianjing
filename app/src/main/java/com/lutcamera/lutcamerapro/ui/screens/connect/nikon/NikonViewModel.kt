@@ -1180,6 +1180,20 @@ class NikonViewModel : ViewModel() {
                     }
                     handleReceivedPhoto(fileName, jpegBytes)
                 }
+
+                override fun onNewPhotoHandle(handle: Int) {
+                    // 相机刚拍的这张不在 GetObjectHandles 里，按句柄补一条，直接插到图库最前面。
+                    viewModelScope.launch(Dispatchers.IO) {
+                        val file = runCatching { ptpClient.readStorageFileByHandle(handle) }.getOrNull()
+                            ?: return@launch
+                        withContext(Dispatchers.Main) {
+                            if (storageFiles.none { it.handle == handle }) {
+                                storageFiles.add(0, file)
+                                addLogInner("📷 新照片已入列：${file.fileName}")
+                            }
+                        }
+                    }
+                }
             }
         )
     }
@@ -2604,14 +2618,10 @@ class NikonViewModel : ViewModel() {
             extraProps.clear()
             return
         }
-        // 对焦/测光/白平衡等扩展属性单独补读，不阻塞电量与存储的首屏显示
-        viewModelScope.launch(Dispatchers.IO) {
-            runCatching { refreshExtendedProps() }
-            // 刚连上时个别属性还没进相机属性表；只在仍有「未上报」时补读一次，
-            // 不再无条件把 40+ 个属性重复读两遍，减少连接瞬间的 PTP 洪泛。
-            kotlinx.coroutines.delay(2500)
-            if (isConnected && extendedPropsMissing()) runCatching { refreshExtendedProps() }
-        }
+        // 连接时只读「电量 / 存储 / 镜头」这几条必要信息。
+        // 与 N-link（com.camerakit.ap.ApPtpClient.connect）保持一致：连上时不发属性全量同步，
+        // 档位描述等进控制页再按需补读 —— 机身只有一条单线程事务队列，
+        // 一次连接就砸四十条 GetDevicePropDesc，图库和取景就全排在后面超时。
         viewModelScope.launch(Dispatchers.IO) {
             val battery = runCatching {
                 ptpClient.getDevicePropValue(0x5001.toShort())?.firstOrNull()?.toInt()
@@ -2752,9 +2762,9 @@ class NikonViewModel : ViewModel() {
             "len" to (imageSizeBytes?.size ?: 0),
             "bytes" to (imageSizeBytes?.joinToString("") { "%02X".format(it) } ?: "null")
         )
-        // 「画质」相关候选：标准 0x5003/0x5004，尼康私有 0xF009(ImageCompression)/0xF00A(ImageSize)，
-        // 先把机身到底报不报这四个码记进日志
-        listOf(0x5003, 0x5004, 0xF009, 0xF00A).forEach { runCatching { ptpClient.fetchPropDesc(it.toShort()) } }
+        // 「画质」相关候选：标准 0x5003/0x5004 上面已经读过，这里只补两个未读的私有码，
+        // 免得同一轮把同样的描述再发一遍，白白占掉单线程命令队列。
+        listOf(0xF009, 0xF00A).forEach { runCatching { ptpClient.fetchPropDesc(it.toShort()) } }
         withContext(Dispatchers.Main) {
             fun keepLabel(oldValue: String, newValue: String?): String =
                 newValue ?: oldValue.takeIf { it.isNotBlank() && it != "相机未上报" && it != "—" } ?: "相机未上报"
@@ -2805,13 +2815,28 @@ class NikonViewModel : ViewModel() {
         }
     }
 
-    private suspend fun descOrNull(prop: Int): NikonPtpClient.PropDesc? {
-        repeat(2) { attempt ->
-            val desc = runCatching { ptpClient.fetchPropDesc(prop.toShort()) }.getOrNull()
-            if (desc != null) return desc
-            if (attempt == 0) kotlinx.coroutines.delay(220)
+    /**
+     * 读到的是「机身忙、这一条没回」而不是「这个属性不支持」。
+     * 前者绝不能重试：单线程命令队列上再排一条，只会把后面的图库/取景一起拖垮。
+     */
+    private fun Throwable.isTimeoutError(): Boolean {
+        var e: Throwable? = this
+        while (e != null) {
+            if (e is java.net.SocketTimeoutException) return true
+            val m = e.message
+            if (m != null && (m.contains("timed out", true) || m.contains("超时"))) return true
+            e = e.cause
         }
-        return null
+        return false
+    }
+
+    private suspend fun descOrNull(prop: Int): NikonPtpClient.PropDesc? {
+        val first = runCatching { ptpClient.fetchPropDesc(prop.toShort()) }
+        first.getOrNull()?.let { return it }
+        // 超时就不重试了：机身正忙，每条 8 秒再等一轮只会让整场会话都在读属性
+        if (first.exceptionOrNull()?.isTimeoutError() == true) return null
+        kotlinx.coroutines.delay(220)
+        return runCatching { ptpClient.fetchPropDesc(prop.toShort()) }.getOrNull()
     }
 
     /**
@@ -3058,6 +3083,8 @@ class NikonViewModel : ViewModel() {
     private suspend fun readExtraProps(): Map<String, ExtraPropState> {
         val result = mutableMapOf<String, ExtraPropState>()
         for ((key, prop) in extraPropIds) {
+            // 连接已断就别再把剩下的几十条空跑一遍（每条还会等 40ms、刷两条 NULL 日志）
+            if (!isConnected) break
             val desc = descOrNull(prop)
             if (desc != null) {
                 val value = extraLabel(key, desc.currentRaw)
@@ -3157,11 +3184,14 @@ class NikonViewModel : ViewModel() {
 
     /** 没有描述时直接读值（UINT16 优先，读不到再试 UINT32） */
     private suspend fun rawValueOrNull(prop: Int): Long? {
-        val u16 = runCatching { ptpClient.getPropRawValue(prop.toShort(), 0x0004) }.getOrNull()
+        val u16Attempt = runCatching { ptpClient.getPropRawValue(prop.toShort(), 0x0004) }
+        val u16 = u16Attempt.getOrNull()
         if (u16 != null) {
             com.lutcamera.lutcamerapro.log.DoukLog.i("Prop", "VALUE_FALLBACK", "prop" to "0x%04X".format(prop), "raw" to u16)
             return u16
         }
+        // 机身忙时不换 UINT32 再读一遍：那是又一条 8 秒事务，堵的是同一根通道
+        if (u16Attempt.exceptionOrNull()?.isTimeoutError() == true) return null
         val u32 = runCatching { ptpClient.getPropRawValue(prop.toShort(), 0x0006) }.getOrNull()
         if (u32 != null) com.lutcamera.lutcamerapro.log.DoukLog.i("Prop", "VALUE_FALLBACK32", "prop" to "0x%04X".format(prop), "raw" to u32)
         return u32

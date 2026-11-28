@@ -1328,7 +1328,13 @@ class DoukState(
                 if (connected && !wasConnected && DoukPrefs.galleryCameraPreload &&
                     cameraPhotos.isEmpty() && !vm.isLoadingStorageFiles
                 ) {
-                    loadCameraPhotos(count = DoukPrefs.galleryPageSize)
+                    // 连接瞬间先让属性同步和取景把单线程命令队列用掉：机身一次只处理一条事务，
+                    // 三方同时抢的结果就是「连上一次，图库/监视/控制全不能用」。
+                    // 预读延后 3 秒、只取 12 张，且不走 AdvancedTransfer；进图库再按页补。
+                    ioScope.launch {
+                        delay(3_000)
+                        if (isConnected) loadCameraPhotos(count = 12, prepareTransfer = false)
+                    }
                 }
                 if (connected && !wasConnected && DoukPrefs.lockedOnly && DoukPrefs.lockedAutoImport) {
                     // 「仅连接后新增」需要连接瞬间的锁定句柄做分界；普通模式不做这次枚举
@@ -2262,8 +2268,8 @@ class DoukState(
     // 枚举目录很便宜（只回句柄），真正贵的是逐张读 ObjectInfo：一次 4000 张等于连发
     // 4000 条 PTP 事务，机身队列被塞满后属性轮询全部超时，整场会话被判掉线。
     // 所以按页读，下拉再扩大窗口。
-    fun loadCameraPhotos(count: Int = DoukPrefs.galleryPageSize) =
-        vm.loadStoragePhotos(prepareTransfer = true, count = count.coerceAtMost(600))
+    fun loadCameraPhotos(count: Int = DoukPrefs.galleryPageSize, prepareTransfer: Boolean = true) =
+        vm.loadStoragePhotos(prepareTransfer = prepareTransfer, count = count.coerceAtMost(600))
     /** 用户主动刷新时才强制重枚举；进图库复用会话内缓存 */
     fun refreshCameraPhotos() = vm.loadStoragePhotos(prepareTransfer = true, force = true)
     val cameraPhotosHasMore: Boolean get() = vm.storageHasMore
