@@ -1024,6 +1024,7 @@ fun DoukSettingsScreen(state: DoukState) {
                     ) { subPage = "filterCategory" }
                 }
             }
+            "picctrl" -> PicCtrlPage(vm = state.vm, onBack = back)
             "filterCategory" -> SettingsSubPage(title = "滤镜分类", onBack = back) {
                 Text(
                     "只对资源页导入的滤镜生效。分类会出现在编辑器滤镜页顶部的分类条里，内置的 18 个滤镜固定在「自带」。",
@@ -1093,7 +1094,7 @@ fun DoukSettingsScreen(state: DoukState) {
                     filterFiles = DoukPrefs.importedResources(context).map { it.name }
                     categoryTick += 1
                 }
-                val files = DoukPrefs.importedResources(context)
+                val files = remember(lutCount, categoryTick) { DoukPrefs.importedResources(context) }
                 val tick = categoryTick
                 Text(
                     "两类文件分开管理：LUT（.cube / .3dl / .look）用于视频监看与灰片还原；滤镜（尼康 .NP3 / .NCP / .NP2）用于图片风格。" +
@@ -1910,6 +1911,22 @@ fun DoukSettingsScreen(state: DoukState) {
                         DoukPrefs.saveFormat
                     ) { v -> saveFormat = v; DoukPrefs.saveFormat = v }
                 }
+            }
+
+            // ========== 相机风格（优化校准 / 云创） ==========
+            Spacer(modifier = Modifier.height(18.dp))
+            SectionTitle("相机风格")
+            SettingCard {
+                SettingRow(
+                    title = "优化校准",
+                    subtitle = "滤镜、NP3 文件或照片影调 → 写进机身 C-1 ~ C-9",
+                    value = when {
+                        !state.isConnected -> "需连接相机"
+                        state.vm.picCtrlSlotInfos.isEmpty() -> "未读取"
+                        state.vm.picCtrlSlotInfos.none { !it.empty } -> "C-1 ~ C-9 均为空"
+                        else -> "已写入 ${state.vm.picCtrlSlotInfos.count { !it.empty }} 个"
+                    }
+                ) { subPage = "picctrl" }
             }
 
             // ========== 图库 ==========
@@ -2856,6 +2873,8 @@ private fun SettingsSubPage(
         ) {
             Spacer(modifier = Modifier.height(DoukSpace.sm))
             content()
+            // 底部留白：设置页外面压着底部 tab 栏，不留白最后几行会被挡住
+            Spacer(modifier = Modifier.height(96.dp))
         }
     }
 }

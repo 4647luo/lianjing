@@ -34,6 +34,9 @@ import java.io.ByteArrayInputStream
 import java.io.File
 import com.lutcamera.lutcamerapro.network.PhotoInbox
 import com.lutcamera.lutcamerapro.ui.douk.TransferCenter
+import com.lutcamera.lutcamerapro.ui.douk.PictureControl
+import com.lutcamera.lutcamerapro.ui.douk.PictureControlCodec
+import com.lutcamera.lutcamerapro.ui.douk.PicCtrlBackupStore
 
 enum class WirelessSubMode(val title: String, val desc: String) {
     AP_DIRECT("AP Direct", "Camera AP Mode (192.168.1.1)"),
@@ -652,6 +655,9 @@ class NikonViewModel : ViewModel() {
     /** 逐项枚举落日志只是开发期取证；常态连接关掉，少 ~38 次 PTP 往返。 */
     private val DETAILED_PROP_DUMP = false
 
+    /** 上次记录过的枚举签名：档位表一变就写一条日志，把机身真实上报的枚举值落盘，便于对照编码。 */
+    private var lastEnumSig = ""
+
     /** 相机文件名一般带递增序号（DSC_0001 / _DSC1234）；没有序号时退回文件时间。 */
     private fun previewOrder(fileName: String, file: File? = null): Long {
         val digits = Regex("(\\d{3,})").find(fileName)?.groupValues?.get(1)?.toLongOrNull()
@@ -674,8 +680,14 @@ class NikonViewModel : ViewModel() {
     var liveFps by mutableIntStateOf(30)
 
     // 动态更新 exposure 列表：连接相机后优先使用相机通讯层 GetDevicePropDesc 上报的真实档位
-    /** 相机上报的一个可选档。含义：[label] 界面显示，[raw] PTP 枚举原始值，[dataType] PTP 数据类型编码 */
-                data class CameraOption(val label: String, val raw: Long, val dataType: Int)
+    /** 相机上报的一个可选档。含义：[label] 界面显示，[raw] PTP 枚举原始值，[dataType] PTP 数据类型编码
+     *  [enabled] 机身是否真的支持这一档；false 时界面灰显、点了不下发（只用来占位说明「本机没有」）。 */
+                data class CameraOption(
+                    val label: String,
+                    val raw: Long,
+                    val dataType: Int,
+                    val enabled: Boolean = true
+                )
 
     var cameraShutterOptions by mutableStateOf<List<CameraOption>>(emptyList())
         private set
@@ -694,9 +706,10 @@ class NikonViewModel : ViewModel() {
         get() {
             // 机身的 0x500F 枚举里通常只有具体 ISO 数值，没有「自动」这一项，
             // 但相机确实支持 ISO 自动（0xFFFF / 0xD0AB ISO 自动控制）。
-            // 这里统一把「自动」放在列表最前面，选它就切自动 ISO。
+            // 这里统一把「自动 ISO」放在列表最前面，选它就是切自动；再选任一数值就回落手动。
             val base = cameraIsoOptions.takeIf { it.isNotEmpty() }?.map { it.label } ?: currentBrand.isos
-            return if (base.any { it == "自动" }) base else listOf("自动") + base
+            val cleaned = base.filterNot { it == "自动" || it == "自动 ISO" }
+            return listOf("自动 ISO") + cleaned
         }
 
     val availableShootModes = listOf(
@@ -708,7 +721,20 @@ class NikonViewModel : ViewModel() {
     var storagePage by mutableIntStateOf(0)
     val pageSize = 50
     var storageFilter by mutableStateOf("All")
-                private val _uiEvent = Channel<NikonUiEvent>(capacity = Channel.BUFFERED)
+
+    // ===== 优化校准（Picture Control）槽位 =====
+    // Z 50II 实测：内置项 itemCode 1..11，自定义槽 C-1..C-9 是 0xC9..0xD1。
+    companion object {
+        const val PICCTRL_ITEM_MAX = 11
+        const val PICCTRL_ITEM_LAST_BUILTIN = 9
+        /** 自定义槽 C-1..C-9 在 Z 系上的 itemCode 起点（0xC9..0xD1） */
+        const val PICCTRL_CUSTOM_FIRST = 0xC9
+        const val PICCTRL_CUSTOM_COUNT = 9
+    }
+    var picCtrlBusy by mutableStateOf(false)
+        private set
+
+    private val _uiEvent = Channel<NikonUiEvent>(capacity = Channel.BUFFERED)
     val uiEvent = _uiEvent.receiveAsFlow()
 
     init {
@@ -1638,6 +1664,271 @@ class NikonViewModel : ViewModel() {
             }
         }
     }
+    // ===== 🎨 优化校准（Picture Control）：把滤镜 / 照片写成相机的 C-1 ~ C-9 =====
+    // 协议事实（Z 50II / V1.11 真机验证）：
+    //   读 0x90CC(itemCode, 0)、写 0x90CD(itemCode, 1) + 614 字节配方、删 0x90CE(itemCode)
+    //   自定义槽 itemCode 0xC9..0xD1 对应 C-1..C-9，空槽读回 36 字节全零。
+
+    /** 一个自定义槽的当前状态，界面直接用。 */
+    data class PicCtrlSlotInfo(
+        val index: Int,
+        val name: String,
+        val empty: Boolean,
+        val bytes: Int,
+        val backup: String,
+        val curve: FloatArray? = null
+    )
+
+    var picCtrlSlotInfos by mutableStateOf<List<PicCtrlSlotInfo>>(emptyList())
+        private set
+    var picCtrlMessage by mutableStateOf("")
+        private set
+
+    /** 读 9 个自定义槽：名字、是否为空、备份情况。 */
+    fun loadPicCtrlSlots() {
+        if (picCtrlBusy) return
+        if (!isConnected) {
+            picCtrlMessage = "未连接相机"
+            return
+        }
+        picCtrlBusy = true
+        viewModelScope.launch(Dispatchers.IO) {
+            val infos = mutableListOf<PicCtrlSlotInfo>()
+            for (i in 0 until PICCTRL_CUSTOM_COUNT) {
+                if (!isConnected) break
+                val code = PICCTRL_CUSTOM_FIRST + i
+                val raw = runCatching { ptpClient.readPicCtrlData(code) }.getOrNull()
+                val empty = PictureControlCodec.isEmptySlot(raw)
+                val name = if (empty) "" else PictureControlCodec.slotName(raw)
+                val curve = raw?.takeIf { it.size >= PictureControlCodec.PAYLOAD_SIZE }
+                    ?.let { PictureControlCodec.parse(it)?.curve }
+                val backup = appContext?.let { PicCtrlBackupStore.describe(it, i + 1) } ?: ""
+                infos += PicCtrlSlotInfo(i + 1, name, empty, raw?.size ?: 0, backup, curve)
+                addLogInner(
+                    "PICCTRL C-${i + 1} (0x%02X) len=%d empty=%s name=%s".format(
+                        code, raw?.size ?: 0, empty.toString(), name
+                    )
+                )
+            }
+            withContext(Dispatchers.Main) {
+                picCtrlSlotInfos = infos
+                picCtrlBusy = false
+                if (!isConnected) picCtrlMessage = "相机已断开，槽位未读完"
+            }
+        }
+    }
+
+    /** 读一个槽的原始数据体（导入/备份/回滚都用它）。 */
+    private suspend fun readSlotRaw(slotIndex: Int): ByteArray? =
+        runCatching { ptpClient.readPicCtrlData(PICCTRL_CUSTOM_FIRST + slotIndex - 1) }.getOrNull()
+
+    /** 机身内置优化校准（itemCode 1..11），只做「微调」的底子，不写回内置。 */
+    data class BuiltinPcInfo(val item: Int, val name: String, val pc: PictureControl?, val bytes: Int)
+
+    var builtinPcInfos by mutableStateOf<List<BuiltinPcInfo>>(emptyList())
+        private set
+
+    private val builtinPcNames = listOf(
+        1 to "标准", 2 to "自然", 3 to "鲜艳", 4 to "单色", 5 to "人像",
+        6 to "风景", 7 to "平直", 8 to "自动", 9 to "平直单色",
+        0x0A to "深色调单色", 0x0B to "丰富色调人像"
+    )
+
+    /** 读内置优化校准的参数与曲线，微调页拿它当起点。 */
+    fun loadBuiltinPcs() {
+        if (!isConnected) {
+            picCtrlMessage = "未连接相机"
+            return
+        }
+        if (picCtrlBusy) return
+        picCtrlBusy = true
+        viewModelScope.launch(Dispatchers.IO) {
+            val out = mutableListOf<BuiltinPcInfo>()
+            for ((item, label) in builtinPcNames) {
+                if (!isConnected) break
+                val raw = runCatching { ptpClient.readPicCtrlData(item) }.getOrNull()
+                val pc = when {
+                    raw == null -> null
+                    raw.size >= PictureControlCodec.PAYLOAD_SIZE -> PictureControlCodec.parse(raw)
+                    else -> PictureControlCodec.approximateBuiltin(
+                        item, PictureControlCodec.slotName(raw)
+                    )
+                }
+                out += BuiltinPcInfo(item, label, pc, raw?.size ?: 0)
+                addLogInner(
+                    "PICCTRL BUILTIN %d(%s) len=%d params=%s %s".format(
+                        item, label, raw?.size ?: 0, pc?.let {
+                            "sat=%.2f sharp=%.2f".format(it.params.saturation, it.params.sharp)
+                        } ?: "-", raw?.take(36)?.joinToString("") {
+                            "%02X".format(it.toInt() and 0xFF)
+                        } ?: ""
+                    )
+                )
+            }
+            withContext(Dispatchers.Main) {
+                builtinPcInfos = out
+                picCtrlBusy = false
+            }
+        }
+    }
+
+    /**
+     * 把一份配方写进指定槽：
+     *   1. 先读出该槽现有内容存进手机备份；
+     *   2. 写 614 字节配方；
+     *   3. 读回逐点比对曲线与名字，不一致就自动按备份回滚。
+     */
+    fun importPictureControl(slotIndex: Int, pc: PictureControl, onResult: (String) -> Unit) {
+        if (!isConnected) {
+            onResult("未连接相机")
+            return
+        }
+        if (slotIndex !in 1..PICCTRL_CUSTOM_COUNT) {
+            onResult("槽位只能是 C-1 ~ C-9")
+            return
+        }
+        if (picCtrlBusy) {
+            onResult("上一个操作还在进行，稍等一下")
+            return
+        }
+        picCtrlBusy = true
+        picCtrlMessage = "正在写入 C-$slotIndex"
+        val payload = pc.toPayload()
+        viewModelScope.launch(Dispatchers.IO) {
+            val ctx = appContext
+            val code = PICCTRL_CUSTOM_FIRST + slotIndex - 1
+            val before = readSlotRaw(slotIndex)
+            if (ctx != null) {
+                PicCtrlBackupStore.save(
+                    ctx, slotIndex, before,
+                    PictureControlCodec.slotName(before), System.currentTimeMillis()
+                )
+            }
+            val res = runCatching { ptpClient.writePicCtrlData(code, payload) }.getOrDefault(-1)
+            addLogInner(
+                "PICCTRL IMPORT C-$slotIndex(0x%02X) name=%s code=0x%04X size=%d".format(
+                    code, pc.name, res, payload.size
+                )
+            )
+            var verify = false
+            var after: ByteArray? = null
+            if (res == 0x2001) {
+                repeat(3) { round ->
+                    if (!verify) {
+                        delay(150L)
+                        after = readSlotRaw(slotIndex)
+                        val a = after
+                        verify = a != null &&
+                            a.size >= PictureControlCodec.PAYLOAD_SIZE &&
+                            PictureControlCodec.sameCurve(payload, a, tolerance = 8) &&
+                            PictureControlCodec.slotName(a).equals(pc.name, ignoreCase = true)
+                        if (!verify) {
+                            addLogInner("PICCTRL VERIFY C-$slotIndex round=$round len=${a?.size ?: 0}")
+                        }
+                    }
+                }
+            }
+            val text = when {
+                res != 0x2001 -> "写入被拒：0x%04X".format(res)
+                verify -> "已写入 C-$slotIndex「${pc.name}」，读回曲线一致，相机菜单里可选它拍摄"
+                else -> {
+                    // 写进去但没读回一致：按备份撤回，避免留下半份配方
+                    val rollback = rollbackRaw(slotIndex, before)
+                    "写入返回成功，但读回校验不一致，已回滚（$rollback）"
+                }
+            }
+            addLogInner("PICCTRL IMPORT RESULT C-$slotIndex $text")
+            withContext(Dispatchers.Main) {
+                picCtrlBusy = false
+                picCtrlMessage = text
+                onResult(text)
+                loadPicCtrlSlots()
+            }
+        }
+    }
+
+    /** 回滚一个槽：备份是 614 配方就写回去，备份记录为「原本为空」就删槽。 */
+    fun rollbackPicCtrlSlot(slotIndex: Int, onResult: (String) -> Unit) {
+        if (!isConnected) {
+            onResult("未连接相机")
+            return
+        }
+        val ctx = appContext
+        if (ctx == null || !PicCtrlBackupStore.hasBackup(ctx, slotIndex)) {
+            onResult("C-$slotIndex 没有备份，不能回滚")
+            return
+        }
+        if (picCtrlBusy) {
+            onResult("上一个操作还在进行，稍等一下")
+            return
+        }
+        picCtrlBusy = true
+        viewModelScope.launch(Dispatchers.IO) {
+            val backup = PicCtrlBackupStore.load(ctx, slotIndex)
+            val text = rollbackRaw(slotIndex, backup)
+            withContext(Dispatchers.Main) {
+                picCtrlBusy = false
+                picCtrlMessage = text
+                onResult(text)
+                loadPicCtrlSlots()
+            }
+        }
+    }
+
+    /** 真正的回滚动作；返回一句结果说明。 */
+    private suspend fun rollbackRaw(slotIndex: Int, backup: ByteArray?): String {
+        val code = PICCTRL_CUSTOM_FIRST + slotIndex - 1
+        return if (backup != null && backup.size >= PictureControlCodec.PAYLOAD_SIZE) {
+            val r = runCatching { ptpClient.writePicCtrlData(code, backup) }.getOrDefault(-1)
+            addLogInner("PICCTRL ROLLBACK C-$slotIndex code=0x%04X".format(r))
+            if (r == 0x2001) "已还原 C-$slotIndex 的原内容" else "回滚失败：0x%04X".format(r)
+        } else {
+            val r = runCatching { ptpClient.deletePicCtrlData(code) }.getOrDefault(-1)
+            addLogInner("PICCTRL CLEAR C-$slotIndex code=0x%04X".format(r))
+            when (r) {
+                0x2001 -> "C-$slotIndex 原来是空的，已清空"
+                0x201D -> "C-$slotIndex 原本就是空的，无需清空"
+                else -> "清空失败：0x%04X".format(r)
+            }
+        }
+    }
+
+    /** 清空一个自定义槽（0x90CE）。 */
+    fun erasePicCtrlSlot(slotIndex: Int, onResult: (String) -> Unit) {
+        if (!isConnected) {
+            onResult("未连接相机")
+            return
+        }
+        if (picCtrlBusy) {
+            onResult("上一个操作还在进行，稍等一下")
+            return
+        }
+        picCtrlBusy = true
+        viewModelScope.launch(Dispatchers.IO) {
+            val code = PICCTRL_CUSTOM_FIRST + slotIndex - 1
+            val before = readSlotRaw(slotIndex)
+            val ctx = appContext
+            if (ctx != null) {
+                PicCtrlBackupStore.save(
+                    ctx, slotIndex, before, PictureControlCodec.slotName(before), System.currentTimeMillis()
+                )
+            }
+            val r = runCatching { ptpClient.deletePicCtrlData(code) }.getOrDefault(-1)
+            val text = when (r) {
+                0x2001 -> "已清空 C-$slotIndex"
+                0x201D -> "C-$slotIndex 本来就是空的"
+                else -> "清空失败：0x%04X".format(r)
+            }
+            addLogInner("PICCTRL ERASE C-$slotIndex code=0x%04X".format(r))
+            withContext(Dispatchers.Main) {
+                picCtrlBusy = false
+                picCtrlMessage = text
+                onResult(text)
+                loadPicCtrlSlots()
+            }
+        }
+    }
+
     // ===== 📁 机身 SD 卡图库加载与无损下载 =====
                 fun fetchCameraPhotos() = loadStoragePhotos()
 
@@ -2422,11 +2713,19 @@ class NikonViewModel : ViewModel() {
         }
     }
 
+    /**
+     * 当前是不是自动 ISO。
+     * 两个来源：0x500F 被读成 0xFFFF（机身直接回报自动档），
+     * 或者「ISO 自动控制」0xD0AB 处于开启。后者更可靠——很多机身在自动时仍回报固定 ISO。
+     */
+    val isoAutoActive: Boolean
+        get() = iso == "自动" || iso == "自动 ISO" || extraProps["isoAuto"]?.value?.contains("开") == true
+
     @JvmName("setIsoSetting")
     fun setIso(value: String) {
         iso = value
         if (!isConnected) return
-        val auto = value == "自动"
+        val auto = value == "自动" || value == "自动 ISO"
         val option = cameraIsoOptions.find { it.label == value }
         val raw = if (auto) 0xFFFFL else (option?.raw ?: parseIsoRaw(value))
         val dataType = option?.dataType ?: 0x0004
@@ -2441,6 +2740,16 @@ class NikonViewModel : ViewModel() {
                 val type = extraProps["isoAuto"]?.options?.firstOrNull()?.dataType ?: 0x0007
                 ok = ptpClient.setPropRawValue(0xD0AB.toShort(), type, 1L)
                 if (ok) extraProps["isoAuto"] = (extraProps["isoAuto"] ?: ExtraPropState()).copy(value = "开启")
+            }
+            // 选具体 ISO 时顺手把「ISO 自动控制」关掉，否则机身仍会按自动上下浮动，
+            // 用户选的值看起来「没生效」。
+            if (!auto) {
+                val autoState = extraProps["isoAuto"]
+                if (autoState != null && autoState.value.contains("开")) {
+                    val type = autoState.options.firstOrNull()?.dataType ?: 0x0007
+                    val offOk = ptpClient.setPropRawValue(0xD0AB.toShort(), type, 0L)
+                    if (offOk) extraProps["isoAuto"] = autoState.copy(value = "关闭")
+                }
             }
             withContext(Dispatchers.Main) {
                 if (ok) {
@@ -2791,9 +3100,23 @@ class NikonViewModel : ViewModel() {
             focusModeOptions = liveFocusOptions ?: standardFocusOptions ?: focusModeOptions
             // 0x500A 在 Z50II 的描述里是 writable=false；0xD061 writable=true，才是可真正下发的属性。
             focusModeWritable = nikonFocusDesc?.writable == true || focusModeOptions.isNotEmpty()
-            enumOptions(wbDesc, ::whiteBalanceLabel)?.let { whiteBalanceOptions = it }
+            enumOptions(wbDesc, ::whiteBalanceLabel, keepUnknown = true)?.let { whiteBalanceOptions = it }
             enumOptions(modeDesc, ::exposureModeLabelOf)?.let { exposureModeOptions = it }
-            enumOptions(driveDesc, ::driveModeLabel)?.let { driveModeOptions = it }
+            enumOptions(driveDesc, ::driveModeLabel, keepUnknown = true)?.let { parsed ->
+                // 机身没上报的高速画面捕捉档（C15/C30/C60/C120）也列出来，灰显说明「本机没有这一档」，
+                // 而不是像以前那样直接消失，用户以为 App 少做了功能。
+                val present = parsed.map { it.raw }.toSet()
+                val canonicalC = listOf(
+                    0x810FL to "高速连拍扩展 C15",
+                    0x8019L to "高速连拍扩展 C30",
+                    0x811EL to "高速连拍扩展 C60",
+                    0x811FL to "高速连拍扩展 C120"
+                ).filterNot { (raw, _) -> raw in present }
+                val merged = parsed + canonicalC.map { (raw, label) ->
+                    CameraOption(label, raw, driveDesc?.dataType ?: 0x0004, enabled = false)
+                }
+                driveModeOptions = merged
+            }
             burstCountOptions = if (burstDesc != null && burstDesc.rangeMax > burstDesc.rangeMin) {
                 (burstDesc.rangeMin..minOf(burstDesc.rangeMax, 100L)).map {
                     CameraOption(if (it == 0L) "不限张数" else "$it 张", it, burstDesc.dataType)
@@ -2804,6 +3127,24 @@ class NikonViewModel : ViewModel() {
             } else burstCountOptions
             enumOptions(afAreaDesc ?: afAreaFallbackDesc, ::afAreaLabel)?.let { afAreaModeOptions = it }
             enumOptions(subjectDesc, ::subjectLabel)?.let { subjectDetectionOptions = it }
+            // 释放模式 / 白平衡 / 动态 D-Lighting 的机身真实枚举值落一条日志（只在变化时写），
+            // 遇到「档位名和机身对不上」时能直接照这份表改编码。
+            val enumSig = buildString {
+                append(driveDesc?.enumValues?.joinToString(",") ?: "")
+                append('|')
+                append(wbDesc?.enumValues?.joinToString(",") ?: "")
+                append('|')
+                append(extras["activeD"]?.options?.joinToString(",") { "${it.raw}" } ?: "")
+            }
+            if (enumSig != lastEnumSig) {
+                lastEnumSig = enumSig
+                com.lutcamera.lutcamerapro.log.DoukLog.i(
+                    "Prop", "ENUM_MAP",
+                    "drive" to (driveDesc?.enumValues?.joinToString(",") ?: "none"),
+                    "wb" to (wbDesc?.enumValues?.joinToString(",") ?: "none"),
+                    "activeD" to (extras["activeD"]?.options?.joinToString(",") { "${it.raw}=${it.label}" } ?: "none")
+                )
+            }
             val mergedExtras = LinkedHashMap<String, ExtraPropState>()
             for ((key, fresh) in extras) {
                 val old = extraProps[key]
@@ -2897,9 +3238,9 @@ class NikonViewModel : ViewModel() {
             0x0001L, 0x8001L -> "低"
             0x0002L, 0x8002L -> "标准"
             0x0003L, 0x8003L -> "高"
-            0x0004L, 0x8004L -> "超高"
+            0x0004L, 0x8004L -> "高+"
             0x0005L, 0x8005L -> "自动"
-            else -> "未识别 D-Lighting 档位"
+            else -> "档位 $raw"
         }
         "imageArea" -> when (raw) {
             0L -> "FX 全画幅"
@@ -3200,6 +3541,9 @@ class NikonViewModel : ViewModel() {
     /** 0x5005 白平衡档位（尼康枚举） */
     private fun whiteBalanceLabel(raw: Long): String = when (raw) {
         0x0000L, 0x0002L, 0x8000L -> "自动"
+        // 标准 PTP 白平衡：1 = 手动、3 = 单次自动（尼康部分机身也用它）
+        0x0001L -> "手动预设"
+        0x0003L -> "单次自动"
         0x0004L, 0x8003L -> "晴天"
         0x0005L, 0x8002L -> "荧光灯"
         0x0006L, 0x8001L -> "白炽灯"
@@ -3208,7 +3552,9 @@ class NikonViewModel : ViewModel() {
         0x8011L, 0x8006L -> "阴影"
         0x8012L -> "色温（手选）"
         0x8013L, 0x8007L -> "预设手动"
-        else -> "未识别白平衡"
+        0x8014L -> "自然光自动"
+        // 机身报了、但还没对上名字的档位：保留原始码，至少能选、能看回读结果
+        else -> "白平衡 0x%04X".format(raw)
     }
 
     /** 0x500E 曝光模式：1=M 2=AUTO 3=A 4=S 5=P */
@@ -3230,12 +3576,17 @@ class NikonViewModel : ViewModel() {
     private fun driveModeLabel(raw: Long): String = when (raw) {
         0x0001L -> "单张拍摄"
         0x0002L -> "连拍"
-        0x8000L + 0x10 -> "低速连拍 CL"
-        0x8000L + 0x11 -> "高速连拍 CH"
-        0x8019L -> "C30 高速连拍"
-        0x810FL -> "C15 高速连拍"
-        0x811EL -> "C60 高速连拍"
-        else -> "释放模式 0x%04X".format(raw)
+        0x8010L -> "低速连拍 CL"
+        0x8011L -> "高速连拍 CH"
+        0x8012L -> "自拍（延迟拍摄）"
+        0x8013L -> "安静释放"
+        // 高速画面捕捉（扩展）档：C15 / C30 / C60 / C120，机身拨盘在 c 档才生效
+        0x8019L -> "高速连拍扩展 C30"
+        0x810FL -> "高速连拍扩展 C15"
+        0x811EL -> "高速连拍扩展 C60"
+        0x811FL, 0x8120L, 0x8121L -> "高速连拍扩展 C120"
+        // 机身报了但还没对上名字的档位：保留原始码，至少能选、能看回读结果
+        else -> "释放档位 0x%04X".format(raw)
     }
 
     /** 0x501C AF 区域模式（本机 Z50II 未上报时不会列出档位） */
@@ -3262,7 +3613,7 @@ class NikonViewModel : ViewModel() {
 
     /** 相机报了、但我们还翻不出来的枚举档位：宁可不列，也不要让用户点到「未知档位」。 */
     private fun isUnlabeledOption(label: String): Boolean =
-        label.startsWith("未识别") || label.contains(" 0x") || label.startsWith("档位 ")
+        label.startsWith("未识别") || label.contains(" 0x")
 
     /**
      * 由相机上报的枚举值生成选项列表。
@@ -3271,20 +3622,22 @@ class NikonViewModel : ViewModel() {
      */
     private fun enumOptions(
         desc: NikonPtpClient.PropDesc?,
-        labelOf: (Long) -> String
+        labelOf: (Long) -> String,
+        keepUnknown: Boolean = false
     ): List<CameraOption>? {
         if (desc == null || !desc.isEnum) return null
         return desc.enumValues
             .map { CameraOption(labelOf(it), it, desc.dataType) }
-            .filter { !isUnlabeledOption(it.label) }
+            .filter { keepUnknown || !isUnlabeledOption(it.label) }
             .distinctBy { "${it.label}:${it.raw}" }
     }
 
     /** C 档（C15/C30/C60）在机身上有硬前置条件，不满足时机身会自己降档，这里把原因说清楚。 */
     private fun hintDriveModeRestriction(label: String): String =
-        if (label.contains("C15") || label.contains("C30") || label.contains("C60"))
-            "（机身要求画质为 JPEG 标准、图像尺寸为「大」、释放模式拨盘在 c 档；不满足时它会自动降档）"
-        else "（机身当前画质/尺寸/拨盘档位限制了这一档）"
+        if (label.contains("C15") || label.contains("C30") || label.contains("C60") || label.contains("C120"))
+            "（机身要求释放模式拨盘在 c 档、画质为 JPEG 标准、图像尺寸为「大」；不满足时它会自动降档）"
+        else
+            "（释放模式受机身拨盘支配：拨盘停在自拍/单张等其它档位时，App 改的档位会被机身覆盖，把拨盘拨到对应档位再试）"
 
     /**
      * 下发枚举类属性，并**以机身回读值**为准刷新界面。

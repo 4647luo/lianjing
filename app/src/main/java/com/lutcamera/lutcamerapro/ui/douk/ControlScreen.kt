@@ -888,6 +888,7 @@ private fun ParamPickerCard(
     val cardWidth = 276.dp
     val cardWidthPx = with(density) { cardWidth.roundToPx() }
     val options = state.optionsOf(target.param.key)
+    val disabled = state.disabledOptionsOf(target.param.key)
     val lock = state.paramLockReason(target.param.key)
     val estimatedHeightPx = with(density) {
         (92.dp + maxOptionsHeight + if (lock != null) 58.dp else 0.dp).roundToPx()
@@ -962,13 +963,14 @@ private fun ParamPickerCard(
                 val current = state.valueOf(target.param.key)
                 options.forEach { option ->
                     val active = option == current
+                    val unavailable = option in disabled
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(horizontal = 6.dp, vertical = 1.dp)
                             .clip(RoundedCornerShape(14.dp))
                             .background(if (active) DoukColors.accentSoft else Color.Transparent)
-                            .clickable(enabled = lock == null) { onPick(option) }
+                            .clickable(enabled = lock == null && !unavailable) { onPick(option) }
                             .padding(horizontal = DoukSpace.sm, vertical = 11.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
@@ -976,6 +978,7 @@ private fun ParamPickerCard(
                             option,
                             style = if (active) DoukType.title else DoukType.body,
                             color = when {
+                                unavailable -> DoukColors.textTertiary
                                 lock != null -> DoukColors.textTertiary
                                 active -> DoukColors.accent
                                 else -> DoukColors.textPrimary

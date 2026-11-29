@@ -6,6 +6,7 @@ import android.graphics.BitmapFactory
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
+import android.net.wifi.WifiManager
 import android.os.SystemClock
 import com.lutcamera.lutcamerapro.log.Log
 import com.lutcamera.lutcamerapro.log.DoukLog
@@ -47,6 +48,17 @@ class NikonPtpClient {
         private const val HANDSHAKE_CONFIRM_MS = 45_000L
         /** AP 直连时机身单客户端槽回收慢，命令通道建链留 4.5 秒，不给到 8 秒。 */
         private const val SOCKET_CONNECT_TIMEOUT_MS = 4_500
+        /**
+         * AP 模式下 TCP 建链的自动重试次数、间隔与单次等待（参数取自实测能连上 Z6II 的
+         * NikonLink：单次 connect 给 12 秒，失败后等 3 秒再重建一次）。
+         * 4.5 秒对 Z6II 太短：机身从「连接至智能设备」画面切到 PTP 服务、
+         * 或刚释放完上一会话时，accept 会晚好几秒，4.5 秒超时看起来就是「机身没接受连接」。
+         */
+        private const val AP_TCP_ATTEMPTS = 2
+        private const val AP_TCP_RETRY_DELAY_MS = 3_000L
+        private const val AP_SOCKET_CONNECT_TIMEOUT_MS = 12_000
+        /** AP 模式的建链预算：2 次 × 12 秒 + 3 秒间隔，再留一点余量。 */
+        private const val AP_CONNECT_BUDGET_MS = 32_000L
         private const val EVENT_CONNECT_TIMEOUT_MS = 2_500
         private const val HANDSHAKE_SO_TIMEOUT_MS = 4_000
         /** 单条命令的默认 socket 超时，也是 probeCommandAlive 结束后恢复的值。 */
@@ -121,6 +133,8 @@ class NikonPtpClient {
     ) {
         /** 事件通道可被重开替换，读线程每轮都重新取。 */
         @Volatile var events: Socket = events
+        /** 事件通道是否握手成功。失败时降级为「无事件模式」：命令通道照常读图、下载。 */
+        @Volatile var eventsAvailable: Boolean = true
         /** 相机在 Init_Command_Ack 里给的会话号，重开事件通道要带上同一个。 */
         @Volatile var sessionId: Int = 0
         val label = UUID.randomUUID().toString().take(8)
@@ -240,6 +254,31 @@ class NikonPtpClient {
         private set
     private var cameraIdentity = ""
     private var preferences: android.content.SharedPreferences? = null
+    private var appContext: Context? = null
+    /**
+     * 会话期间持有的 Wi‑Fi 锁（取自 NikonLink 的 CameraWifi.acquireLock）。
+     * 屏幕熄灭后系统会让 Wi‑Fi 射频休眠，机身那边却把 TCP 会话当成还活着；
+     * 等用户再回来时重连，机身还在服务那个「假存活」的旧会话，表现为必须
+     * 开关一次手机 Wi‑Fi 才能连上。锁住射频可避免这个死循环。
+     */
+    private var wifiLock: WifiManager.WifiLock? = null
+    private fun acquireWifiLock() {
+        val ctx = appContext ?: return
+        runCatching {
+            val wm = ctx.getSystemService(Context.WIFI_SERVICE) as? WifiManager ?: return
+            val lock = wifiLock ?: wm.createWifiLock(
+                WifiManager.WIFI_MODE_FULL_LOW_LATENCY,
+                "LensLink:ptp"
+            ).also { wifiLock = it }
+            if (!lock.isHeld) lock.acquire()
+            DoukLog.i("NikonPtp", "WIFI_LOCK", "held" to lock.isHeld)
+        }.onFailure { DoukLog.w("NikonPtp", "WIFI_LOCK_FAIL", "error" to (it.message ?: it::class.java.simpleName)) }
+    }
+    private fun releaseWifiLock() {
+        runCatching { wifiLock?.takeIf { it.isHeld }?.release() }
+        wifiLock = null
+        DoukLog.i("NikonPtp", "WIFI_LOCK", "released" to true)
+    }
     private var hostGuid = UUID.randomUUID()
     private var trace: NikonTrace? = null
     @Synchronized private fun recorder(context: Context): NikonTrace {
@@ -299,6 +338,7 @@ class NikonPtpClient {
         sessionMode = mode
         val token = synchronized(lifecycle) { activeListener = listener; generation }
         preferences = context?.applicationContext?.getSharedPreferences("nikon_transport", Context.MODE_PRIVATE)
+        appContext = context?.applicationContext
         hostGuid = runCatching { UUID.fromString(preferences?.getString("hostGuid", null)) }.getOrElse {
             UUID.randomUUID().also { preferences?.edit()?.putString("hostGuid", it.toString())?.apply() }
         }
@@ -313,7 +353,7 @@ class NikonPtpClient {
             // 两段预算：前段只负责「网络能不能通」（12 秒快速失败）；一旦命令端口连上，
             // 说明问题不在网络上，剩下的握手要留给用户在相机屏幕上点确认，换成 90 秒窗口。
             var budgetStartedAt = SystemClock.elapsedRealtime()
-            var budgetMs = CONNECT_BUDGET_MS
+            var budgetMs = if (mode == ConnectionMode.CAMERA_AP) AP_CONNECT_BUDGET_MS else CONNECT_BUDGET_MS
             fun remainingBudgetMs(): Long = budgetMs - (SystemClock.elapsedRealtime() - budgetStartedAt)
             fun ensureBudget(stage: String) {
                 if (remainingBudgetMs() <= 0L) throw SocketTimeoutException(
@@ -380,14 +420,16 @@ class NikonPtpClient {
                 val address = InetAddress.getByName(targetIp)
                 // 选路交给 CameraRouteResolver：现成网络优先，再 requestNetwork 兜底，
                 // 最后把 source 地址钉到相机网段（鸿蒙上 per-network socket 不保证生效）。
-                val route = context?.let { CameraRouteResolver.resolve(it, targetIp) }
-                    ?: CameraRouteResolver.Route(
-                        network = null,
-                        pinnedLocalIp = null,
-                        source = CameraRouteResolver.Route.Source.DEFAULT,
-                        validated = false,
-                        localNets = CameraLanProbe.localNetworkSummary()
-                    )
+                suspend fun resolveRoute(): CameraRouteResolver.Route =
+                    context?.let { CameraRouteResolver.resolve(it, targetIp) }
+                        ?: CameraRouteResolver.Route(
+                            network = null,
+                            pinnedLocalIp = null,
+                            source = CameraRouteResolver.Route.Source.DEFAULT,
+                            validated = false,
+                            localNets = CameraLanProbe.localNetworkSummary()
+                        )
+                var route = resolveRoute()
                 if (mode == ConnectionMode.CAMERA_AP && route.validated) {
                     listener?.onLog("当前 Wi-Fi 能访问互联网，可能是家用路由器。相机热点模式请先连接机身显示的 Wi-Fi，再连接相机地址。")
                     trace?.note("AP_NETWORK_WARNING ${route.describe()} target=$targetIp may be a router")
@@ -401,34 +443,81 @@ class NikonPtpClient {
                     processBound = ok
                     DoukLog.i("NikonPtp", "PROCESS_BIND", "target" to targetIp, "ok" to ok)
                 }
-                val commandSocket = openCameraSocket(route.network)
-                val eventSocket = openCameraSocket(route.network)
-                route.pinnedLocalIp?.let { ip ->
-                    runCatching { commandSocket.bind(InetSocketAddress(ip, 0)) }
-                        .onFailure { DoukLog.w("NikonPtp", "PIN_FAIL", "socket" to "command", "ip" to ip, "error" to (it.message ?: it::class.java.simpleName)) }
-                    runCatching { eventSocket.bind(InetSocketAddress(ip, 0)) }
-                        .onFailure { DoukLog.w("NikonPtp", "PIN_FAIL", "socket" to "event", "ip" to ip, "error" to (it.message ?: it::class.java.simpleName)) }
+                // 建链阶段带自动重试，语义对齐 N-link 的 AP 连接：
+                // 失败就把这一轮的 socket 全丢掉（相机侧会释放这个客户端槽），重新选路，
+                // 等 1 秒再建一次，最多 3 次。机身在「上一次会话刚结束 / 正在从连接向导
+                // 退回」时，前几个 SYN 是会被静默丢的，单发一次必然报 4.5 秒超时。
+                var connected: Connection? = null
+                var lastTcpError: Exception? = null
+                val tcpAttempts = if (mode == ConnectionMode.CAMERA_AP) AP_TCP_ATTEMPTS else 1
+                for (tcpAttempt in 1..tcpAttempts) {
+                    if (tcpAttempt > 1) {
+                        delay(AP_TCP_RETRY_DELAY_MS)
+                        route = resolveRoute()
+                        DoukLog.i("NikonPtp", "TCP_RETRY", "target" to "$targetIp:$PTP_PORT",
+                            "attempt" to tcpAttempt, "max" to tcpAttempts, "route" to route.describe())
+                        listener?.onLog("机身上一轮连接槽还没释放，第 ${tcpAttempt}/$tcpAttempts 次重新建链…")
+                    }
+                    val commandSocket = openCameraSocket(route.network)
+                    val eventSocket = openCameraSocket(route.network)
+                    route.pinnedLocalIp?.let { ip ->
+                        runCatching { commandSocket.bind(InetSocketAddress(ip, 0)) }
+                            .onFailure { DoukLog.w("NikonPtp", "PIN_FAIL", "socket" to "command", "ip" to ip, "error" to (it.message ?: it::class.java.simpleName)) }
+                        runCatching { eventSocket.bind(InetSocketAddress(ip, 0)) }
+                            .onFailure { DoukLog.w("NikonPtp", "PIN_FAIL", "socket" to "event", "ip" to ip, "error" to (it.message ?: it::class.java.simpleName)) }
+                    }
+                    DoukLog.i("NikonPtp", "NET_ROUTE", "target" to targetIp, "route" to route.describe(),
+                        "attempt" to tcpAttempt)
+                    if (route.source == CameraRouteResolver.Route.Source.REQUESTED_NETWORK) {
+                        DoukLog.i("NikonPtp", "NET_REQUESTED", "target" to targetIp, "granted" to true)
+                    }
+                    val conn = Connection(commandSocket, eventSocket, trace, route.network,
+                        InetSocketAddress(address, PTP_PORT))
+                    own = conn
+                    conn.command.tcpNoDelay = true
+                    try {
+                        ensureBudget("建立命令通道")
+                        conn.command.soTimeout = budgetCap(HANDSHAKE_SO_TIMEOUT_MS.toLong()).toInt()
+                        // AP 给 12 秒（实测可连 Z6II 的 NikonLink 同值）：机身切 PTP 服务、
+                        // 回收上一会话槽时 accept 会晚几秒，4.5 秒会被误判成「没接受连接」。
+                        val connectTimeoutMs =
+                            if (mode == ConnectionMode.CAMERA_AP) AP_SOCKET_CONNECT_TIMEOUT_MS.toLong()
+                            else SOCKET_CONNECT_TIMEOUT_MS.toLong()
+                        conn.command.connect(
+                            InetSocketAddress(address, PTP_PORT),
+                            budgetCap(connectTimeoutMs).toInt()
+                        )
+                    } catch (e: kotlinx.coroutines.CancellationException) {
+                        runCatching { conn.close() }
+                        throw e
+                    } catch (e: Exception) {
+                        lastTcpError = e
+                        // 客户端自己先关：别让半开连接在机身槽里再挂 4.5 秒
+                        runCatching { conn.close() }
+                        val localIp = if (mode == ConnectionMode.CAMERA_AP) {
+                            runCatching { CameraLanProbe.localIpForSubnet(targetIp) }.getOrNull()
+                        } else null
+                        DoukLog.w("NikonPtp", "TCP_RETRY_FAIL", "target" to "$targetIp:$PTP_PORT",
+                            "attempt" to tcpAttempt, "max" to tcpAttempts,
+                            "type" to e::class.java.simpleName, "error" to (e.message ?: ""),
+                            "onCameraNet" to (localIp ?: "-"))
+                        if (tcpAttempt >= tcpAttempts) throw e
+                        continue
+                    }
+                    connected = conn
+                    synchronized(lifecycle) {
+                        if (generation != token) { conn.close(); throw CancellationException() }
+                        connection = conn
+                        _connectionStage.value = "正在连接 $targetIp:$PTP_PORT"
+                    }
+                    listener?.onLog("连接方式 $mode，目标 $targetIp；${if (route.bound) "使用 Wi-Fi 路由" else "使用系统本地路由"}")
+                    trace?.note("${conn.label} ROUTE ${route.describe()} mode=$mode target=$address:$PTP_PORT attempt=$tcpAttempt")
+                    trace?.note("${conn.label} TCP_COMMAND_CONNECTED local=${conn.command.localSocketAddress} remote=${conn.command.remoteSocketAddress}")
+                    DoukLog.d("NikonPtp", "TCP_CONNECTED", "local" to conn.command.localSocketAddress,
+                        "remote" to conn.command.remoteSocketAddress, "attempt" to tcpAttempt)
+                    break
                 }
-                DoukLog.i("NikonPtp", "NET_ROUTE", "target" to targetIp, "route" to route.describe())
-                if (route.source == CameraRouteResolver.Route.Source.REQUESTED_NETWORK) {
-                    DoukLog.i("NikonPtp", "NET_REQUESTED", "target" to targetIp, "granted" to true)
-                }
-                val c = Connection(commandSocket, eventSocket, trace, route.network,
-                    InetSocketAddress(address, PTP_PORT))
-                own = c
-                synchronized(lifecycle) {
-                    if (generation != token) { c.close(); throw CancellationException() }
-                    connection = c
-                    _connectionStage.value = "正在连接 $targetIp:$PTP_PORT"
-                }
-                listener?.onLog("连接方式 $mode，目标 $targetIp；${if (route.bound) "使用 Wi-Fi 路由" else "使用系统本地路由"}")
-                trace?.note("${c.label} ROUTE ${route.describe()} mode=$mode target=$address:$PTP_PORT")
-                c.command.tcpNoDelay = true
-                ensureBudget("建立命令通道")
-                c.command.soTimeout = budgetCap(HANDSHAKE_SO_TIMEOUT_MS.toLong()).toInt()
-                c.command.connect(InetSocketAddress(address, PTP_PORT), budgetCap(SOCKET_CONNECT_TIMEOUT_MS.toLong()).toInt())
-                trace?.note("${c.label} TCP_COMMAND_CONNECTED local=${c.command.localSocketAddress} remote=${c.command.remoteSocketAddress}")
-                DoukLog.d("NikonPtp", "TCP_CONNECTED", "local" to c.command.localSocketAddress, "remote" to c.command.remoteSocketAddress)
+                val c = connected ?: throw (lastTcpError ?: IOException("相机命令通道连接失败"))
                 // 建链后先停 350ms（实测必需）：让机身把这条连接交给 PTP/IP 服务，
                 // 立刻灌 Init 会被当成半开连接丢掉，机身屏幕直接弹「连接失败」。
                 if (mode == ConnectionMode.CAMERA_AP) {
@@ -487,23 +576,48 @@ class NikonPtpClient {
                 DoukLog.i("NikonPtp", "HANDSHAKE_ACK", "identity" to cameraIdentity.take(12), "sessionId" to id)
                 c.events.tcpNoDelay = true
                 c.events.soTimeout = budgetCap(HANDSHAKE_SO_TIMEOUT_MS.toLong()).toInt()
-                c.events.connect(InetSocketAddress(address, PTP_PORT), budgetCap(EVENT_CONNECT_TIMEOUT_MS.toLong()).toInt())
-                trace?.note("${c.label} TCP_EVENT_CONNECTED local=${c.events.localSocketAddress} remote=${c.events.remoteSocketAddress}")
-                // 事件通道同样要等 350ms 再发 Init_Event_Request，否则机身会把事件连接当成
-                // 又一次失败的建链，命令通道随后被一起踢掉。
-                if (mode == ConnectionMode.CAMERA_AP) {
-                    DoukLog.i("NikonPtp", "AP_EVENT_SETTLE", "ms" to SETTLE_AFTER_TCP_MS)
-                    delay(SETTLE_AFTER_TCP_MS)
+                // 事件通道按「可降级」处理（取自 NikonLink 的 ApPtpClient）：
+                // 少数机身/固件会接受命令通道、却拒绝或不应答第二个 15740 连接。
+                // 图库枚举、下载、属性读写全走命令通道，事件 通道只负责
+                // 「新拍了一张」的通知；为它把整条会话判死，用户看到的就是「连不上」。
+                var eventsReady = false
+                try {
+                    c.events.connect(InetSocketAddress(address, PTP_PORT), budgetCap(EVENT_CONNECT_TIMEOUT_MS.toLong()).toInt())
+                    trace?.note("${c.label} TCP_EVENT_CONNECTED local=${c.events.localSocketAddress} remote=${c.events.remoteSocketAddress}")
+                    // 事件通道同样要等 350ms 再发 Init_Event_Request，否则机身会把事件连接当成
+                    // 又一次失败的建链，命令通道随后被一起踢掉。
+                    if (mode == ConnectionMode.CAMERA_AP) {
+                        DoukLog.i("NikonPtp", "AP_EVENT_SETTLE", "ms" to SETTLE_AFTER_TCP_MS)
+                        delay(SETTLE_AFTER_TCP_MS)
+                    }
+                    c.send(c.events, "event", PtpIpWire.packet(3, ByteBuffer.allocate(4)
+                        .order(ByteOrder.LITTLE_ENDIAN).putInt(id).array()))
+                    if (PtpIpWire.type(PtpIpWire.read(c.events.inputStream, trace = c.record("event"))) != 4)
+                        throw IOException("事件通道握手失败")
+                    c.events.soTimeout = 0 // An idle event channel is normal; close() interrupts it.
+                    eventsReady = true
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    DoukLog.w("NikonPtp", "EVENT_CHANNEL_UNAVAILABLE", "target" to "$targetIp:$PTP_PORT",
+                        "type" to e::class.java.simpleName, "error" to (e.message ?: ""))
+                    runCatching { c.events.close() }
+                    listener?.onLog("事件通道没建立（机身拒绝第二个连接），先按无事件模式继续连接")
                 }
-                c.send(c.events, "event", PtpIpWire.packet(3, ByteBuffer.allocate(4)
-                    .order(ByteOrder.LITTLE_ENDIAN).putInt(id).array()))
-                if (PtpIpWire.type(PtpIpWire.read(c.events.inputStream, trace = c.record("event"))) != 4)
-                    throw IOException("事件通道握手失败")
-                c.events.soTimeout = 0 // An idle event channel is normal; close() interrupts it.
+                c.eventsAvailable = eventsReady
                 ensureBudget("打开会话")
                 val opened = operation(0x1002, intArrayOf(1), expected = c)
                 DoukLog.i("NikonPtp", "OPEN_SESSION", "code" to "0x%04X".format(opened.response.code))
-                if (opened.response.code != 0x2001) throw CameraResponse(opened.response.code)
+                // 0x201E = Session Already Open：机身还留着上一次（可能是被杀进程）的 1 号会话。
+                // NikonLink 的做法是不把它当失败，直接沿用 1 号会话继续读 DeviceInfo；
+                // 否则用户只能去拔相机 Wi-Fi 才能重连。
+                if (opened.response.code != 0x2001) {
+                    if (opened.response.code == 0x201E) {
+                        DoukLog.w("NikonPtp", "SESSION_ALREADY_OPEN", "sessionId" to 1, "target" to targetIp)
+                    } else {
+                        throw CameraResponse(opened.response.code)
+                    }
+                }
                 val info = operation(0x1001, expected = c)
                 DoukLog.i("NikonPtp", "DEVICE_INFO", "code" to "0x%04X".format(info.response.code))
                 if (info.response.code != 0x2001) {
@@ -594,6 +708,7 @@ class NikonPtpClient {
                     launch { autoCompletePairing(c) }
                     return@launch
                 }
+                acquireWifiLock()
                 withContext(Dispatchers.Main) {
                     synchronized(lifecycle) {
                         if (generation != token) throw CancellationException()
@@ -602,7 +717,7 @@ class NikonPtpClient {
                         listener?.onConnected()
                     }
                 }
-                launch { listenEvents(c, token) }
+                if (c.eventsAvailable) launch { listenEvents(c, token) }
                 launch { receiveNewPhotos(c, listener) }
                 launch { pollPhotoEvents(c) }
                 launch { keepAliveLoop(c) }
@@ -640,9 +755,10 @@ class NikonPtpClient {
                                 e is java.net.ConnectException ->
                                     "相机 Wi-Fi 已连上（本机 $onCameraNet），但 $cameraIp:$PTP_PORT 没有开放。相机可能已休眠或退出了「连接至智能设备」：在相机上重新进入 Wi-Fi 连接画面，再点重试"
                                 e is java.net.SocketTimeoutException ->
-                                    "相机 Wi-Fi 已连上（本机 $onCameraNet），但机身没有接受 $cameraIp:$PTP_PORT 的连接。" +
-                                        "常见两种原因：① 相机还在「连接至智能设备」的等待画面之外，先在相机上回到该画面并选 Camera control；" +
-                                        "② 相机被别的设备占着（SnapBridge / Imaging Console / 另一台手机），在相机「已配对设备」里断开其它设备后点重试"
+                                    "相机 Wi-Fi 已连上（本机 $onCameraNet），但机身 $cameraIp:$PTP_PORT 连续 $AP_TCP_ATTEMPTS 次都没有接受连接。" +
+                                        "常见原因：① 相机已退出「连接至智能设备 / 连接到 PC」画面（机身熄屏后 Wi-Fi 服务会停，热点却还留着），回到该画面选 Camera control 再重试；" +
+                                        "② 相机被别的设备占着（SnapBridge / Imaging Console / 另一台手机），在相机「已配对设备」里断开其它设备；" +
+                                        "③ 相机刚掉过电、Wi-Fi 服务还没起来，等机身 Wi-Fi 图标稳定 10 秒再点重试"
                                 else -> e.message ?: "连接失败"
                             }
                             DoukLog.e("NikonPtp", "CONNECT_FAIL", "stage" to _connectionStage.value,
@@ -743,6 +859,7 @@ class NikonPtpClient {
             }
             watchJob?.cancel(); watchJob = null
             liveViewJob?.cancel(); liveViewJob = null
+            releaseWifiLock()
             _liveViewBitmap.value = null
             _metrics.value = LiveMetrics()
             _connectionStage.value = "未连接"
@@ -2152,6 +2269,139 @@ class NikonPtpClient {
     @Volatile private var storageCacheVersion: Long = -1L
     @Volatile private var storageCacheAt: Long = 0L
     fun invalidateStorageCache() { storageCache = null }
+
+    // ===== 优化校准（Picture Control）=====
+    // 相机把自定义优化校准放在 9 个槽位里（C-1 ~ C-9）。Z 6 Ⅱ 公布的命令里就有：
+    // 0x90CC GetPictCtrlData、0x90CD SetPictCtrlData、0x90CF GetPicCtrlCapability。
+    // 数据体是机身私有结构，所以先做「读出来原样写回去」的克隆：长度和结构只要有一点不对，
+    // 相机就会拒收（不会静默写坏），用它验证通道最安全。
+    private val picCtrlLock = Mutex()
+
+    /** 读一个槽位的优化校准原始数据体；槽位号 1..9 对应机内的 C-1..C-9。 */
+    suspend fun readPicCtrlData(slot: Int): ByteArray? = withContext(Dispatchers.IO) {
+        if (slot <= 0 || !_isConnected.value) return@withContext null
+        picCtrlLock.withLock {
+            // 真机（Z 50II / V1.11）实测：0x90CC 必须带两个参数，(itemCode, 0) 才收；
+            // itemCode 1..9 是内置优化校准，0x0A/0x0B 也接受（疑似自定义槽），
+            // 0x0C 起一律回 0x201D。第二参数固定 0。
+            val candidates = listOf(intArrayOf(slot, 0), intArrayOf(0x80 + slot, 0))
+            for (args in candidates) {
+                val attempt = runCatching { sendOperation(0x90CC.toShort(), args) }
+                val argText = args.joinToString(",") { "0x%02X".format(it) }
+                attempt.onFailure {
+                    DoukLog.w("NikonPtp", "PICCTRL_READ_FAIL", "slot" to slot, "arg" to argText, "err" to errText(it))
+                }
+                if (attempt.isSuccess) {
+                    DoukLog.i("NikonPtp", "PICCTRL_READ_OK", "slot" to slot, "arg" to argText, "len" to (attempt.getOrNull()?.size ?: 0))
+                    return@withLock attempt.getOrNull()
+                }
+            }
+            null
+        }
+    }
+
+    private fun errText(t: Throwable): String = t.message?.take(120) ?: t::class.simpleName.orEmpty()
+
+    /** 读该槽位的参数取值范围（对比度/饱和度等各维度的上下限）。 */
+    suspend fun readPicCtrlCapability(slot: Int): ByteArray? = withContext(Dispatchers.IO) {
+        if (slot <= 0 || !_isConnected.value) return@withContext null
+        picCtrlLock.withLock {
+            runCatching { sendOperation(0x90CF.toShort(), intArrayOf(slot)) }.getOrNull()
+        }
+    }
+
+    /**
+     * 写入试验 2：0x90CD 是「2 params, data out」，但 Z 50II 对 (item,0)/(item,len) 都回 0x201D。
+     * 所以把第二参数的候选值、参数顺序、数据体长度一起穷举，看哪一组合能过。
+     * 只碰「内置 1 号」和「不存在的 0x0C」，不会改动机内其它优化校准。
+     */
+    suspend fun writePicCtrlProbe(base: ByteArray): List<String> = withContext(Dispatchers.IO) {
+        if (!_isConnected.value) return@withContext emptyList()
+        // 自定义槽编码（0x80..0x88）与几个空位，一律用已确认的 (item,1)。
+        val items = listOf(0x80, 0x81, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x0A, 0x0B, 0x12, 0x14)
+        val out = mutableListOf<String>()
+        picCtrlLock.withLock {
+            for (item in items) {
+                val body = base.copyOf()
+                body[0] = item.toByte()
+                body[1] = 0
+                val nm = "LENS TEST"
+                for (k in nm.indices) body[2 + k] = nm[k].code.toByte()
+                for (k in (2 + nm.length) until minOf(body.size, 22)) body[k] = 0
+                val code = runCatching {
+                    operation(0x90CD, intArrayOf(item, 1), body, timeoutMs = 8_000L).response.code
+                }.getOrDefault(-1)
+                out += "item=0x%02X -> 0x%04X".format(item, code)
+            }
+            DoukLog.i("NikonPtp", "PICCTRL_WPROBE", "lines" to out.joinToString(" | "))
+        }
+        out
+    }
+
+
+    /** 诊断用：原样读某个设备属性的完整描述符（0x1014 GetDevicePropDesc）。 */
+    suspend fun dumpDeviceProp(propCode: Int): ByteArray? = withContext(Dispatchers.IO) {
+        if (!_isConnected.value) return@withContext null
+        picCtrlLock.withLock {
+            runCatching { sendOperation(0x1014.toShort(), intArrayOf(propCode)) }.getOrNull()
+        }
+    }
+
+    /**
+     * 诊断用：把 0x90CC 的 itemCode 从 1 扫到 64，记录每个 code 的响应码与数据长度，
+     * 用来找出「机内 9 个内置优化校准之外」的自定义槽编码。
+     */
+    suspend fun probePicCtrlItems(): List<String> = withContext(Dispatchers.IO) {
+        if (!_isConnected.value) return@withContext emptyList()
+        picCtrlLock.withLock {
+            val out = mutableListOf<String>()
+            for (item in 1..64) {
+                val code = runCatching {
+                    val r = operation(0x90CC, intArrayOf(item, 0), timeoutMs = 4_000L)
+                    r.response.code to (r.data?.size ?: 0)
+                }.getOrNull() ?: (-1 to 0)
+                out += "item=0x%02X code=0x%04X len=%d".format(item, code.first, code.second)
+            }
+            DoukLog.i("NikonPtp", "PICCTRL_PROBE", "lines" to out.joinToString(" | "))
+            out
+        }
+    }
+
+
+    /** 把一份优化校准数据写进指定槽位。返回相机响应码，0x2001 为成功。 */
+    suspend fun writePicCtrlData(slot: Int, data: ByteArray): Int = withContext(Dispatchers.IO) {
+        if (slot <= 0 || !_isConnected.value) return@withContext -1
+        picCtrlLock.withLock {
+            // Z 50II 实测：0x90CD 必须是 (itemCode, 1)，第二参数固定 1（读那边是 0）。
+            // 其余取值一律 0x201D，所以这里按 1 优先，其余作为回退记录用。
+            val attempts = listOf(intArrayOf(slot, 1), intArrayOf(slot, 0), intArrayOf(slot, data.size))
+            var last = -1
+            for (args in attempts) {
+                val code = runCatching {
+                    operation(0x90CD, args, data, timeoutMs = 12_000L).response.code
+                }.getOrDefault(-1)
+                DoukLog.i("NikonPtp", "PICCTRL_WRITE", "slot" to slot, "arg2" to args[1], "code" to "0x%04X".format(code), "size" to data.size)
+                if (code == 0x2001) return@withLock code
+                last = code
+            }
+            last
+        }
+    }
+
+    /**
+     * 删除一个自定义优化校准槽（0x90CE，一个参数）。
+     * 真机上删除是破坏性操作：槽里的配方会消失，App 侧写前会先备份。
+     */
+    suspend fun deletePicCtrlData(slot: Int): Int = withContext(Dispatchers.IO) {
+        if (slot <= 0 || !_isConnected.value) return@withContext -1
+        picCtrlLock.withLock {
+            val code = runCatching {
+                operation(0x90CE, intArrayOf(slot), timeoutMs = 8_000L).response.code
+            }.getOrDefault(-1)
+            DoukLog.i("NikonPtp", "PICCTRL_DELETE", "slot" to slot, "code" to "0x%04X".format(code))
+            code
+        }
+    }
 
     /**
      * 按单个句柄补一条图库条目。

@@ -89,16 +89,21 @@ object CameraHotspot {
 
     /**
      * 尼康相机热点名：一代多为 `Nikon_WU2_...`，二代 `NIKON_Z 6II_...`，
-     * 三代仍是 `NIKON_...`；这里只按前缀判断，避免把家里的路由器选进来。
+     * 三代仍是 `NIKON_...`；部分机型直接用机身型号当热点名（`Z 6_2` / `Z8` / `Zf`）。
+     * 这里按前缀判断，避免把家里的路由器选进来。
      */
     fun isCameraSsid(ssid: String): Boolean {
         val s = ssid.trim().trim('"')
         if (s.isEmpty()) return false
         val upper = s.uppercase()
-        // 尼康机身热点名均以 NIKON 开头（一代 Nikon_WU2、二代 NIKON_Z 6II、三代 NIKON_...）；
-        // 不再用裸 "Z+数字" 前缀，避免把非尼康路由器列进候选。
-        return upper.startsWith("NIKON")
+        if (upper.startsWith("NIKON")) return true
+        // 型号式热点名：Z 6_2 / Z6II / Z8 / Z f / Zf。要求 Z 后面紧跟数字或 F，
+        // 不会把 ZTE、Zyxel 这类路由器名字误判进来。
+        return MODEL_SSID.containsMatchIn(upper)
     }
+
+    /** Z 系机身型号作为 SSID：`Z 6_2`、`Z6II`、`Z8`、`Zf`、`Z 50_2`。 */
+    private val MODEL_SSID = Regex("^Z\\s?(\\d|F)")
 
     /** 当前扫到的相机热点（需要定位/附近 Wi‑Fi 权限，拿不到就返回空）。 */
     fun nearbyCameraSsids(context: Context): List<String> =

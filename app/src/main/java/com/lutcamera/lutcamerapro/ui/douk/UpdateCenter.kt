@@ -97,8 +97,7 @@ object UpdateCenter {
      * 每次启动 App 都检查一次 GitHub Release；失败静默，只有发现新版本才弹窗。
      * 返回 true 表示本次确实弹出了更新对话框，调用方可以据此决定是否再弹别的提示。
      */
-    suspend fun checkOnLaunch(activity: Activity): Boolean {
-        val info = (check(BuildConfig.VERSION_NAME) as? Result.Success)?.info ?: return false
+    suspend fun checkOnLaunch(activity: Activity): Boolean {        val info = (check(BuildConfig.VERSION_NAME) as? Result.Success)?.info ?: return false
         if (!info.isNewer || info.apkUrl.isNullOrBlank()) return false
         // 「该版本不提示」只压制同一个版本；出现更新的版本仍会提示。
         if (info.version == DoukPrefs.ignoredUpdateVersion) return false
@@ -295,21 +294,120 @@ object UpdateCenter {
         else -> String.format(Locale.US, "%.0f KB", bytes / 1024.0)
     }
 
+    /** 当前正在显示的下载卡片，取消按钮用它来关掉。 */
+    private var activeCard: DownloadCard? = null
+
+    /** 下载进度卡片：系统的 ProgressDialog 是直角老样式，这里和更新弹窗统一成圆角卡片。 */
+    private class DownloadCard(
+        val dialog: Dialog,
+        val message: TextView,
+        val bar: android.widget.ProgressBar
+    ) {
+        fun update(text: String, percent: Int) {
+            message.text = text
+            if (percent >= 0) {
+                bar.isIndeterminate = false
+                bar.progress = percent
+            } else {
+                bar.isIndeterminate = true
+            }
+        }
+
+        fun dismiss() {
+            runCatching { dialog.dismiss() }
+        }
+    }
+
+    private fun buildDownloadCard(activity: Activity, onCancel: () -> Unit): DownloadCard {
+        val night = (activity.resources.configuration.uiMode and
+            Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+        val density = activity.resources.displayMetrics.density
+        fun dp(v: Int) = (v * density).toInt()
+        fun dpf(v: Int) = v * density
+        val accent = runCatching { DoukColors.accentState.value.toArgb() }.getOrDefault(0xFFFF6900.toInt())
+        val cardColor = if (night) 0xFF1F1F21.toInt() else 0xFFFFFFFF.toInt()
+        val titleColor = if (night) 0xFFF4F5F7.toInt() else 0xFF17181A.toInt()
+        val bodyColor = if (night) 0xFFB6BABF.toInt() else 0xFF5A5F66.toInt()
+        val trackColor = if (night) 0xFF2E3034.toInt() else 0xFFEDEEF0.toInt()
+
+        val root = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(22), dp(20), dp(22), dp(16))
+            background = GradientDrawable().apply {
+                cornerRadius = dpf(20)
+                setColor(cardColor)
+            }
+        }
+        root.addView(TextView(activity).apply {
+            text = "正在下载更新"
+            textSize = 17f
+            setTextColor(titleColor)
+            setTypeface(typeface, Typeface.BOLD)
+        })
+        val message = TextView(activity).apply {
+            text = "连接 GitHub…"
+            textSize = 12.5f
+            setTextColor(bodyColor)
+            setPadding(0, dp(8), 0, 0)
+        }
+        root.addView(message)
+        val bar = android.widget.ProgressBar(
+            activity, null, android.R.attr.progressBarStyleHorizontal
+        ).apply {
+            max = 100
+            progress = 0
+            isIndeterminate = true
+            val lp = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(6)
+            ).apply { topMargin = dp(14) }
+            layoutParams = lp
+            progressDrawable = GradientDrawable().apply {
+                gradientType = GradientDrawable.LINEAR_GRADIENT
+                cornerRadius = dpf(3)
+                setColor(trackColor)
+                colors = intArrayOf(accent, accent)
+            }
+        }
+        root.addView(bar)
+        val cancel = TextView(activity).apply {
+            text = "取消"
+            textSize = 13.5f
+            gravity = Gravity.CENTER
+            setTextColor(accent)
+            setPadding(dp(16), dp(9), dp(16), dp(9))
+            background = GradientDrawable().apply {
+                cornerRadius = dpf(12)
+                setColor(Color.TRANSPARENT)
+                setStroke(dp(1), accent)
+            }
+            isClickable = true
+            setOnClickListener { onCancel() }
+        }
+        root.addView(cancel, LinearLayout.LayoutParams(dp(96), LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+            topMargin = dp(16)
+            gravity = Gravity.END
+        })
+
+        val dialog = Dialog(activity).apply {
+            requestWindowFeature(Window.FEATURE_NO_TITLE)
+            setContentView(root)
+            setCancelable(false)
+            setCanceledOnTouchOutside(false)
+        }
+        val screen = activity.resources.displayMetrics
+        val width = minOf((screen.widthPixels * 0.86f).toInt(), (520 * screen.density).toInt())
+        dialog.window?.apply {
+            setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+            setLayout(width, WindowManager.LayoutParams.WRAP_CONTENT)
+        }
+        dialog.show()
+        return DownloadCard(dialog, message, bar)
+    }
+
     private fun downloadAndInstall(activity: Activity, info: Info) {
         if (info.apkUrl.isNullOrBlank()) {
             Toast.makeText(activity, "更新清单没有提供 APK 下载地址", Toast.LENGTH_LONG).show()
             return
-        }
-        val progress = ProgressDialog(activity).apply {
-            setTitle("正在下载更新")
-            // 首包回来之前不假装知道进度：GitHub 连不上时显示转圈而不是永远 0%。
-            setMessage("连接 GitHub…")
-            setProgressStyle(ProgressDialog.STYLE_HORIZONTAL)
-            max = 100
-            progress = 0
-            isIndeterminate = true
-            setCancelable(false)
-            setCanceledOnTouchOutside(false)
         }
         val owner = activity as? LifecycleOwner
         if (owner == null) {
@@ -317,26 +415,21 @@ object UpdateCenter {
             return
         }
         var job: Job? = null
-        progress.setButton(DialogInterface.BUTTON_NEGATIVE, "取消") { _, _ ->
+        val progress = buildDownloadCard(activity) {
             runCatching { job?.cancel() }
-            runCatching { progress.dismiss() }
+            runCatching { UpdateCenter.activeCard?.dismiss() }
         }
-        progress.show()
+        activeCard = progress
         job = owner.lifecycleScope.launch {
             val result = runCatching {
                 download(activity, info) { p ->
                     if (!activity.isFinishing) {
-                        progress.setMessage(p.text())
-                        if (p.percent >= 0) {
-                            progress.isIndeterminate = false
-                            progress.progress = p.percent
-                        } else {
-                            progress.isIndeterminate = true
-                        }
+                        progress.update(p.text(), p.percent)
                     }
                 }
             }
-            runCatching { progress.dismiss() }
+            progress.dismiss()
+            activeCard = null
             result.onSuccess { file ->
                 if (!install(activity, file)) {
                     Toast.makeText(activity, "下载完成，请允许安装未知来源应用后重试", Toast.LENGTH_LONG).show()
@@ -354,18 +447,84 @@ object UpdateCenter {
     /** 应用内下载失败时，给用户一个明确可用的备用路径，而不是只丢一句 Toast。 */
     fun showBaiduFallback(context: Context, reason: String) {
         if (context is Activity && (context.isFinishing || context.isDestroyed)) return
-        AlertDialog.Builder(context)
-            .setTitle("应用内下载失败")
-            .setMessage("$reason\n\n可以改用百度网盘下载最新版本，提取码 lk01。")
-            .setPositiveButton("打开百度网盘") { _, _ ->
-                runCatching {
-                    context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(BAIDU_MIRROR_URL)))
-                }.onFailure {
-                    Toast.makeText(context, "没有可打开浏览器的应用", Toast.LENGTH_SHORT).show()
+        val activity = context as? Activity ?: return
+        val night = (activity.resources.configuration.uiMode and
+            Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+        val density = activity.resources.displayMetrics.density
+        fun dp(v: Int) = (v * density).toInt()
+        fun dpf(v: Int) = v * density
+        val accent = runCatching { DoukColors.accentState.value.toArgb() }.getOrDefault(0xFFFF6900.toInt())
+        val cardColor = if (night) 0xFF1F1F21.toInt() else 0xFFFFFFFF.toInt()
+        val titleColor = if (night) 0xFFF4F5F7.toInt() else 0xFF17181A.toInt()
+        val bodyColor = if (night) 0xFFB6BABF.toInt() else 0xFF5A5F66.toInt()
+
+        val dialog = Dialog(activity).apply { requestWindowFeature(Window.FEATURE_NO_TITLE) }
+        fun pill(label: String, filled: Boolean, onClick: () -> Unit): TextView =
+            TextView(activity).apply {
+                text = label
+                textSize = 13.5f
+                gravity = Gravity.CENTER
+                setPadding(dp(18), dp(10), dp(18), dp(10))
+                setTextColor(if (filled) Color.WHITE else accent)
+                background = GradientDrawable().apply {
+                    cornerRadius = dpf(12)
+                    setColor(if (filled) accent else Color.TRANSPARENT)
+                    if (!filled) setStroke(dp(1), accent)
                 }
+                isClickable = true
+                setOnClickListener { onClick() }
             }
-            .setNegativeButton("取消", null)
-            .show()
+
+        val root = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(22), dp(20), dp(22), dp(16))
+            background = GradientDrawable().apply {
+                cornerRadius = dpf(20)
+                setColor(cardColor)
+            }
+        }
+        root.addView(TextView(activity).apply {
+            text = "应用内下载失败"
+            textSize = 17f
+            setTextColor(titleColor)
+            setTypeface(typeface, Typeface.BOLD)
+        })
+        root.addView(TextView(activity).apply {
+            text = "$reason\n\n可以改用百度网盘下载最新版本，提取码 lk01。"
+            textSize = 13f
+            setTextColor(bodyColor)
+            setPadding(0, dp(10), 0, 0)
+        })
+        val buttons = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.END
+            setPadding(0, dp(18), 0, 0)
+        }
+        buttons.addView(pill("取消", false) { dialog.dismiss() })
+        buttons.addView(
+            pill("打开百度网盘", true) {
+                runCatching {
+                    activity.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(BAIDU_MIRROR_URL)))
+                }.onFailure {
+                    Toast.makeText(activity, "没有可打开浏览器的应用", Toast.LENGTH_SHORT).show()
+                }
+                dialog.dismiss()
+            },
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { leftMargin = dp(10) }
+        )
+        root.addView(buttons)
+
+        dialog.setContentView(root)
+        val screen = activity.resources.displayMetrics
+        val width = minOf((screen.widthPixels * 0.86f).toInt(), (520 * screen.density).toInt())
+        dialog.window?.apply {
+            setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+            setLayout(width, WindowManager.LayoutParams.WRAP_CONTENT)
+        }
+        dialog.show()
     }
 
     /**

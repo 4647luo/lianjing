@@ -246,7 +246,7 @@ private val HSL_RANGES = listOf(
 )
 
 /** 滤镜预设：一组真正的图像参数，强度 0..100 按比例混回原图。 */
-private data class FilterLook(
+internal data class FilterLook(
     val exposure: Float = 0f,
     val contrast: Float = 0f,
     val saturation: Float = 0f,
@@ -256,12 +256,12 @@ private data class FilterLook(
     val mono: Float = 0f
 )
 
-private val FILTERS = listOf(
+internal val FILTERS = listOf(
     "原图", "鲜明", "柔和", "胶片", "复古", "黑白", "高反差黑白", "冷调", "暖阳",
     "青橙", "森系", "日落", "夜景", "通透", "低饱和", "奶油", "港风", "赛博"
 )
 
-private val FILTER_LOOKS: Map<String, FilterLook> = mapOf(
+internal val FILTER_LOOKS: Map<String, FilterLook> = mapOf(
     "鲜明" to FilterLook(contrast = 16f, saturation = 36f),
     "柔和" to FilterLook(contrast = -14f, saturation = -6f, fade = 10f),
     "胶片" to FilterLook(contrast = 10f, saturation = -8f, temperature = 8f, fade = 16f),

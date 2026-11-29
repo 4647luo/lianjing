@@ -881,7 +881,14 @@ class DoukState(
         // 没连相机就不给档位假数据，统一显示占位符
         if (!isConnected) return "—"
         return when (key) {
-        "iso" -> if (usbOnly) (usbIso?.let { "ISO $it" } ?: "USB 未上报") else vm.iso
+        "iso" -> if (usbOnly) (usbIso?.let { "ISO $it" } ?: "USB 未上报") else {
+            // 自动 ISO 时把机身实际用的感光度一起写出来：AUTO ISO 400
+            val v = vm.iso
+            if (vm.isoAutoActive) {
+                val num = v.removePrefix("ISO").trim()
+                if (num.isNotEmpty() && num.all { it.isDigit() }) "AUTO ISO $num" else "AUTO ISO"
+            } else v
+        }
         "shutter" -> vm.shutterSpeed
         "aperture" -> vm.aperture
         "ev" -> vm.exposureComp
@@ -965,6 +972,12 @@ class DoukState(
         "movieAutoDistortion", "movieCrop", "movieAutoDx", "movieTimeCode",
         "movieCountUp", "movieDropFrame" -> vm.extraOptions(key)
         else -> emptyList()
+    }
+
+    /** 机身不支持、只在列表里灰显占位的档位（目前只有释放模式的 C15/C30/C60/C120）。 */
+    fun disabledOptionsOf(key: String): Set<String> = when (key) {
+        "drive" -> vm.driveModeOptions.filterNot { it.enabled }.map { it.label }.toSet()
+        else -> emptySet()
     }
 
     fun setParam(key: String, value: String) {
@@ -1069,20 +1082,17 @@ class DoukState(
             "shutter" -> when {
                 usbOnly -> "USB 通道未开放快门写入"
                 vm.autoExposureLocked -> "机身在自动／场景档，快门由相机决定；把机顶拨盘转到 M 或 S 再试"
-                !vm.shutterWritable -> "相机把快门上报为只读（只给 1 个档位）"
                 vm.availableShutterSpeeds.size <= 1 -> "相机只上报 1 个快门档位，无法远程改"
                 else -> null
             }
             "aperture" -> when {
                 usbOnly -> "USB 通道未开放光圈写入"
                 vm.autoExposureLocked -> "机身在自动／场景档，光圈由相机决定；把机顶拨盘转到 M 或 A 再试"
-                !vm.apertureWritable -> "相机把光圈上报为只读（只给 1 个档位）"
                 vm.availableApertures.size <= 1 -> "镜头当前只上报 1 个光圈档位"
                 else -> null
             }
             "iso" -> when {
                 usbOnly -> null
-                !vm.isoWritable -> "相机把 ISO 上报为只读"
                 vm.availableIsos.size <= 1 -> "相机只上报 1 个 ISO 档位"
                 else -> null
             }
@@ -1091,7 +1101,6 @@ class DoukState(
             "metering" -> if (vm.meteringOptions.isEmpty()) "相机未上报测光模式档位" else null
             "focusMode" -> when {
                 vm.focusModeOptions.isEmpty() -> "相机未上报对焦模式档位"
-                !vm.focusModeWritable -> "相机把对焦模式上报为只读，只能在机身/镜头上切换 MF/AF"
                 else -> null
             }
             "afAreaMode" -> when {
@@ -1118,7 +1127,6 @@ class DoukState(
             "movieAutoDistortion", "movieCrop", "movieAutoDx", "movieTimeCode",
             "movieCountUp", "movieDropFrame" -> when {
                 vm.extraOptions(key).isEmpty() -> "相机未上报这一项的可选档位，暂时只能在机身上调"
-                !vm.extraWritable(key) -> "相机把这一项上报为只读，手机端不能改"
                 else -> null
             }
             else -> null
@@ -1132,12 +1140,8 @@ class DoukState(
             usbOnly -> null
             vm.autoExposureLocked ->
                 "机身当前不在 M/A/S/P 档，快门与光圈由相机决定（只上报 1 个值）。把机顶模式拨盘转到 M 或 S，回控制页下拉刷新即可远程调。"
-            !vm.shutterWritable && !vm.apertureWritable ->
-                "相机把快门和光圈都上报为只读：把镜头/机身切换到 M 档，或直接在机身上调。"
-            !vm.shutterWritable ->
-                "相机把快门上报为只读：把机顶拨盘转到 M 或 S 档再调。"
-            !vm.apertureWritable ->
-                "光圈由镜头光圈环/机身控制（相机上报为只读），快门与 ISO 仍可远程调。"
+            vm.availableShutterSpeeds.size <= 1 && vm.availableApertures.size <= 1 ->
+                "相机只上报了 1 个快门/光圈值（机身多半在自动档），远程改可能不生效；把机顶拨盘转到 M/A/S 再试。"
             else -> null
         }
 
@@ -1324,6 +1328,25 @@ class DoukState(
                     lastAutoConnectAttemptAt = 0L
                     ble.stopScan()
                     lanScanning = false
+                    // 之前探端口失败留下的「连接失败」提示不能一直挂着：
+                    // STA 下相机重新入网后端口晚几秒才开，App 稍后自动连上了，界面却还写着失败。
+                    if (!wasConnected) {
+                        val stale = lastHint.startsWith("连接失败") || lastHint.startsWith("暂时没连上") ||
+                            lastHint.startsWith("还没连上")
+                        if (stale) {
+                            val name = vm.cameraModel.takeIf { it.isNotBlank() && it != "相机未上报" } ?: "相机"
+                            lastHint = "已连接：$name"
+                        }
+                        // 刚连上的头一轮属性读取常撞在机身忙（大量「相机未上报」），
+                        // 等 2 秒再补一轮，把没读到的项填上。
+                        ioScope.launch {
+                            delay(2_000)
+                            if (isConnected) {
+                                vm.refreshCameraParams(silent = true)
+                                vm.refreshBodyStatus()
+                            }
+                        }
+                    }
                 }
                 if (connected && !wasConnected && DoukPrefs.galleryCameraPreload &&
                     cameraPhotos.isEmpty() && !vm.isLoadingStorageFiles
@@ -1580,12 +1603,25 @@ class DoukState(
     private fun resolveApTarget(context: Context, requested: String): Pair<String, String> {
         val manual = requested.trim()
         if (manual.isNotEmpty() && manual != NikonPtpClient.DEFAULT_NIKON_AP_IP) return manual to "手动"
-        val remembered = context.applicationContext
+        val app = context.applicationContext
+        // 相机自己做热点时它就是网关：手机加入该热点后，默认路由的网关地址就是机身地址。
+        // 这比「记住上次的 IP」可靠 —— 换过网络、换过机身之后记忆值可能还指着旧网段。
+        val ssid = CameraHotspot.currentSsid(app)
+        val onCameraAp = ssid != null && CameraHotspot.isCameraSsid(ssid)
+        val gateway = CameraLanProbe.gatewayCandidates(app).firstOrNull { CameraLanProbe.isValidIpv4(it) }
+        if (onCameraAp && gateway != null) {
+            DoukLog.i("Connect", "AP_GATEWAY", "ip" to gateway, "ssid" to ssid)
+            return gateway to "网关"
+        }
+        val remembered = app
             .getSharedPreferences("nikon_transport", Context.MODE_PRIVATE)
             .getString(PREF_LAST_AP_IP, null)
             ?.trim()
             ?.takeIf { CameraLanProbe.isValidIpv4(it) }
-        if (!remembered.isNullOrBlank()) return remembered to "记忆"
+        // 记忆地址只在「当前确实落在它所在网段」时才算数，否则换网后必然连空。
+        if (!remembered.isNullOrBlank() && CameraLanProbe.localIpForSubnet(remembered) != null) {
+            return remembered to "记忆"
+        }
         return NikonPtpClient.DEFAULT_NIKON_AP_IP to "默认"
     }
 
@@ -1650,28 +1686,19 @@ class DoukState(
                 DoukLog.i("Connect", "AP_DIRECT", "target" to chosen,
                     "mdns" to mdns.joinToString(","),
                     "note" to "AP 模式跳过 15740 端口探测，保留唯一连接机会给 PTP/IP")
-                // 第一次失败多半是机身还在复位（上一个客户端槽没回收完）：等 3 秒自动再来，
-                // 不让用户自己算时间点重试。最多 3 次，都失败才把失败原因常驻出来。
-                for (attempt in 0 until 3) {
-                    withContext(Dispatchers.Main) {
-                        if (chosen != target) lastHotIp = chosen
-                        lastHint = if (attempt == 0) "相机热点模式，直接建立 PTP/IP 会话（$chosen）…"
-                        else "相机复位中，第 ${attempt + 1} 次尝试（$chosen）…"
-                        vm.connect(context.applicationContext, chosen, skipPreflight = true)
-                    }
-                    if (awaitConnected(13_000)) {
-                        DoukLog.i("Connect", "AP_CONNECTED", "target" to chosen, "attempt" to attempt + 1)
-                        // 记住这次真正连上的地址，下次手动没填时直接用，不再靠猜默认值。
-                        rememberApTarget(context.applicationContext, chosen)
-                        return@launch
-                    }
-                    if (attempt < 2) {
-                        DoukLog.w("Connect", "AP_RETRY_WAIT", "attempt" to attempt + 1, "waitMs" to 3000)
-                        withContext(Dispatchers.Main) {
-                            lastHint = "这次没连上，等相机复位 3 秒后自动重试（${attempt + 2}/3）…"
-                        }
-                        delay(3_000)
-                    }
+                // 机身回收上一会话槽要几秒：重试现在放在 PTP 传输层（NikonPtpClient 里
+                // 2 次 × 12 秒 + 3 秒间隔，和实测能连 Z6II 的 NikonLink 同参数），
+                // 这里只发一次连接、把等待窗口给足，不再在外面叠一层重试
+                // （外层重试会和内层抢同一个连接槽，日志里只剩一串「忽略重复请求」）。
+                withContext(Dispatchers.Main) {
+                    if (chosen != target) lastHotIp = chosen
+                    lastHint = "相机热点模式，直接建立 PTP/IP 会话（$chosen）…"
+                    vm.connect(context.applicationContext, chosen, skipPreflight = true)
+                }
+                if (awaitConnected(38_000)) {
+                    DoukLog.i("Connect", "AP_CONNECTED", "target" to chosen, "attempt" to 1)
+                    // 记住这次真正连上的地址，下次手动没填时直接用，不再靠猜默认值。
+                    rememberApTarget(context.applicationContext, chosen)
                 }
                 return@launch
             }
@@ -1761,9 +1788,9 @@ class DoukState(
                             "平板自己开着「个人热点」时会占住同一张 Wi-Fi 网卡，请先在系统设置里关闭个人热点" +
                             "（设置 › 热点与连接 › 个人热点），再点「连接相机热点」重试"
                     onCameraNet == null ->
-                        "连接失败：手机不在相机网段（本机 $nets，相机 $target）。先在设备页点「连接相机 Wi‑Fi」或到系统 WLAN 里连上相机显示的热点，出现「无法访问互联网」提示时选保持连接，再点重试"
+                        "暂时没连上：手机不在相机网段（本机 $nets，相机 $target）。先在设备页点「连接相机 Wi‑Fi」或到系统 WLAN 里连上相机显示的热点，出现「无法访问互联网」提示时选保持连接，再点重试"
                     else ->
-                        "连接失败：相机 Wi-Fi 已连上，但 $target:${CameraLanProbe.PTP_PORT} 没有开放。相机可能已休眠或退出了「连接至智能设备」，在相机上重新进入 Wi-Fi 连接画面后再点重试"
+                        "暂时没连上：相机已入网，但 $target:${CameraLanProbe.PTP_PORT} 还没开放。相机可能刚连上路由/正在退出休眠，App 会继续自动重试；连上后这里会自动变成「已连接」"
                 }
                 lastHint = "$base\n${generation.hint}"
             }
@@ -1862,29 +1889,28 @@ class DoukState(
                 }
                 is CameraHotspot.Result.Joined -> {
                     withContext(Dispatchers.Main) {
-                        lastHint = "已加入「$clean」，正在确认相机的 PTP 端口…"
+                        lastHint = "已加入「$clean」，正在建立 PTP/IP 会话…"
                     }
-                    // 热点的 DHCP / 相机端口开放有几秒延迟，这里给一次短探测窗口
-                    delay(1200)
-                    val hits = CameraLanProbe.probePreferred(
-                        context = app,
-                        ips = result.cameraIps + CameraLanProbe.priorityTargets(app, emptyList()),
-                        timeoutMs = 1200
-                    )
-                    val ip = hits.firstOrNull()?.ip
+                    // 相机热点下网关就是机身：直接拿它建链，**不再对 15740 做多点并发探测**。
+                    // 机身只有一个客户端槽，探测的「建链即关」会被记成失败连接，
+                    // 探完再连的正式握手常被丢掉（表现就是「第一次点连接总失败」）。
+                    val candidate = result.cameraIps.firstOrNull { CameraLanProbe.isValidIpv4(it) }
                     withContext(Dispatchers.Main) {
-                        if (ip == null) {
+                        if (candidate == null) {
                             val dropMs = CameraHotspot.lastDropAfterMs()
                             lastHint = if (dropMs in 1..20_000L)
                                 "连接失败：相机热点入网后被系统断开了（约 ${(dropMs / 1000).coerceAtLeast(1)} 秒）。" +
                                     "请先关闭本机「个人热点」再点连接；同时确认相机仍停在「连接至智能设备」的等待画面。"
-                            else "连接失败：热点已连上，但 15740 没有回应。请在相机上确认已进入「连接至智能设备」的等待画面，" +
+                            else "连接失败：热点已连上，但没读到相机的网关地址。请在相机上确认已进入「连接至智能设备」的等待画面，" +
                                 "相机屏幕不再显示等待时把 Wi‑Fi 关一次再开，然后重新点「连接相机热点（备用）」。"
                         } else {
-                            lastTargetIp = ip
-                            lastHint = "热点已连上，相机在 $ip，正在建立 PTP/IP 会话…"
-                            DoukLog.i("CameraHotspot", "HOTSPOT_TARGET", "ip" to ip)
-                            connectSafely(context, ip, skipPreflight = true)
+                            lastTargetIp = candidate
+                            lastHint = "热点已连上，相机在 $candidate，正在建立 PTP/IP 会话…"
+                            DoukLog.i("CameraHotspot", "HOTSPOT_TARGET", "ip" to candidate,
+                                "source" to "gateway", "candidates" to result.cameraIps.joinToString(","))
+                            // 让机身回收上一轮可能残留的客户端槽，再发正式握手。
+                            delay(400)
+                            connectSafely(context, candidate, skipPreflight = true)
                         }
                     }
                 }
