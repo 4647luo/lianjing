@@ -286,6 +286,24 @@ object DoukLog {
     /** 当前内存里的日志快照（旧 → 新）。 */
     fun snapshot(): List<String> = synchronized(lock) { buffer.toList() }
 
+    /**
+     * 生成诊断包前等队列落盘。日志是异步写的，直接打 ZIP 容易漏掉用户刚操作的最后几行；
+     * 这里最多等 [timeoutMs]，超时也继续打包，不能因为日志线程卡住让反馈发不出去。
+     */
+    fun flushForDiagnostics(timeoutMs: Long = 800L) {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        var emptyStreak = 0
+        while (System.currentTimeMillis() < deadline) {
+            if (fileQueue.isEmpty()) {
+                emptyStreak++
+                if (emptyStreak >= 2) return
+            } else {
+                emptyStreak = 0
+            }
+            runCatching { Thread.sleep(10) }
+        }
+    }
+
     fun clear() {
         synchronized(lock) { buffer.clear() }
         mainHandler.post { version++ }

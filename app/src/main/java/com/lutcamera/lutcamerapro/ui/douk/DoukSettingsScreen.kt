@@ -690,15 +690,16 @@ fun DoukSettingsScreen(state: DoukState) {
                 val stamp = SimpleDateFormat("yyyyMMdd-HHmm", Locale.US).format(Date())
                 diagnosticsExportLauncher.launch("lianjing-diagnostics-$stamp.zip")
             },
-            onSendMail = { withLogs ->
+            onSendMail = { withLogs, issue ->
                 if (withLogs) {
                     scope.launch {
                         val msg = withContext(Dispatchers.IO) {
                             DoukDiagnostics.email(
                                 context,
                                 FEEDBACK_MAIL,
-                                "连镜 反馈（$APP_VERSION）",
-                                feedbackBody()
+                                feedbackSubject(issue),
+                                feedbackBody(issue),
+                                issue
                             ).fold(
                                 { "已生成诊断包并拉起邮件客户端，请确认收件人后发送" },
                                 { "发送失败：${it.message}" }
@@ -707,7 +708,7 @@ fun DoukSettingsScreen(state: DoukState) {
                         Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
                     }
                 } else {
-                    sendFeedback(context)
+                    sendFeedback(context, issue)
                 }
             }
         )
@@ -2586,14 +2587,20 @@ private fun displayName(context: Context, uri: Uri): String? =
         } else null
     }
 
-/** 反馈邮件正文：把需要用户填的内容留成空行，别让人对着空白邮件发呆。 */
-private fun feedbackBody(): String = buildString {
+/** 反馈邮件标题：把问题摘要塞进标题，部分邮件客户端不预填正文时也能一眼看到问题。 */
+private fun feedbackSubject(issue: String): String {
+    val brief = issue.replace(Regex("\\s+"), " ").trim().take(28)
+    return if (brief.isBlank()) "连镜 反馈（$APP_VERSION）" else "连镜 反馈（$APP_VERSION）｜$brief"
+}
+
+/** 反馈邮件正文：用户填的问题描述放最前面，后面保留复现步骤模板。 */
+private fun feedbackBody(issue: String): String = buildString {
     appendLine("版本：$APP_VERSION")
     appendLine("设备：${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL}")
     appendLine("系统：Android ${android.os.Build.VERSION.RELEASE} (SDK ${android.os.Build.VERSION.SDK_INT})")
     appendLine()
     appendLine("【问题描述】")
-    appendLine("（简单说一下哪里不对，例如：连接相机后点快门没反应）")
+    appendLine(issue.trim().ifBlank { "（未填写）" })
     appendLine()
     appendLine("【复现步骤】")
     appendLine("1. ")
@@ -2606,12 +2613,12 @@ private fun feedbackBody(): String = buildString {
     appendLine("（相机型号、连接方式 Wi‑Fi/USB/蓝牙、是否必现，有截图可以一起附上）")
 }
 
-/** 反馈：拉邮件客户端，正文预填版本、机型和需要用户填写的模板 */
-private fun sendFeedback(context: Context) {
+/** 反馈：拉邮件客户端，正文预填用户填写的问题描述与版本信息 */
+private fun sendFeedback(context: Context, issue: String) {
     val intent = Intent(Intent.ACTION_SENDTO, Uri.parse("mailto:")).apply {
         putExtra(Intent.EXTRA_EMAIL, arrayOf(FEEDBACK_MAIL))
-        putExtra(Intent.EXTRA_SUBJECT, "连镜 反馈（$APP_VERSION）")
-        putExtra(Intent.EXTRA_TEXT, feedbackBody())
+        putExtra(Intent.EXTRA_SUBJECT, feedbackSubject(issue))
+        putExtra(Intent.EXTRA_TEXT, feedbackBody(issue))
     }
     runCatching { context.startActivity(intent) }.onFailure {
         Toast.makeText(context, "没有找到邮件客户端，可手动发到 $FEEDBACK_MAIL", Toast.LENGTH_LONG).show()
@@ -3170,11 +3177,12 @@ private fun PresetExportPanel(
 private fun FeedbackPanel(
     onBack: () -> Unit,
     onSaveDiagnostics: () -> Unit,
-    onSendMail: (Boolean) -> Unit
+    onSendMail: (Boolean, String) -> Unit
 ) {
     BackHandler(onBack = onBack)
     var showMailDialog by remember { mutableStateOf(false) }
     var attachLogs by remember { mutableStateOf(true) }
+    var issue by remember { mutableStateOf("") }
 
     SettingsSubPage(title = "反馈与建议", onBack = onBack) {
         Text(
@@ -3191,7 +3199,7 @@ private fun FeedbackPanel(
             SettingDivider()
             SettingRow(
                 "发送邮箱",
-                "收件人已填 $FEEDBACK_MAIL；正文带问题模板，诊断日志可勾选",
+                "收件人已填 $FEEDBACK_MAIL；先写问题描述，邮件正文和诊断包都会带上",
             ) { showMailDialog = true }
         }
         Spacer(modifier = Modifier.height(12.dp))
@@ -3210,6 +3218,18 @@ private fun FeedbackPanel(
             title = { Text("发送反馈邮件", color = DoukColors.textPrimary) },
             text = {
                 Column {
+                    OutlinedTextField(
+                        value = issue,
+                        onValueChange = { if (it.length <= 600) issue = it },
+                        label = { Text("问题描述") },
+                        placeholder = { Text("例如：连上相机后点快门没反应，重启 App 仍然如此") },
+                        minLines = 3,
+                        maxLines = 6,
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = DoukShapes.cardSmall,
+                        supportingText = { Text("${issue.length}/600 · 会写进邮件正文和诊断包") }
+                    )
+                    Spacer(modifier = Modifier.height(10.dp))
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -3238,11 +3258,12 @@ private fun FeedbackPanel(
             },
             confirmButton = {
                 TextButton(
+                    enabled = issue.isNotBlank(),
                     onClick = {
                         showMailDialog = false
-                        onSendMail(attachLogs)
+                        onSendMail(attachLogs, issue.trim())
                     }
-                ) { Text("发送邮箱", color = DoukColors.accent) }
+                ) { Text("发送邮箱", color = if (issue.isNotBlank()) DoukColors.accent else DoukColors.textTertiary) }
             },
             dismissButton = {
                 TextButton(onClick = { showMailDialog = false }) {

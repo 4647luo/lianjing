@@ -28,8 +28,14 @@ object DoukDiagnostics {
 
     private const val MAX_FILES_PER_DIR = 40
 
-    /** 生成到 cache/diagnostics，返回文件；调用方负责在 IO 线程调用。 */
-    fun build(context: Context): File {
+    /**
+     * 生成到 cache/diagnostics，返回文件；调用方负责在 IO 线程调用。
+     * [issue] 是用户在「反馈与建议」里填的问题描述，会原样放进 issue.txt，
+     * 邮件正文也会带上，避免只有一堆日志、没有现场说明。
+     */
+    fun build(context: Context, issue: String = ""): File {
+        // 日志是异步落盘的，先等队列写完，否则会漏掉用户刚点过的那几步。
+        DoukLog.flushForDiagnostics()
         val dir = File(context.cacheDir, "diagnostics").apply { mkdirs() }
         // 只保留最近 3 个诊断包，避免缓存无限增长
         dir.listFiles()?.sortedByDescending { it.lastModified() }?.drop(3)?.forEach { it.delete() }
@@ -37,6 +43,8 @@ object DoukDiagnostics {
         val file = File(dir, "lianjing-diagnostics-$stamp.zip")
         ZipOutputStream(FileOutputStream(file)).use { zip ->
             addText(zip, "README.txt", readme(context, stamp))
+            addText(zip, "issue.txt", issueText(context, issue, stamp))
+            addText(zip, "summary.txt", diagnosticSummary(context, issue))
             addText(zip, "device-info.txt", deviceInfo(context))
             addText(zip, "settings/preset.json", settingsJson(context))
             addDir(zip, File(context.filesDir, "douk-logs"), "logs")
@@ -72,9 +80,10 @@ object DoukDiagnostics {
         context: Context,
         to: String,
         subject: String,
-        body: String
+        body: String,
+        issue: String = ""
     ): Result<File> = runCatching {
-        val file = build(context)
+        val file = build(context, issue)
         val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
         val intent = Intent(Intent.ACTION_SEND).apply {
             type = "application/zip"
@@ -116,12 +125,74 @@ object DoukDiagnostics {
         file
     }
 
+    private fun issueText(context: Context, issue: String, stamp: String): String = buildString {
+        appendLine("连镜 问题反馈")
+        appendLine("生成时间：$stamp")
+        appendLine("版本：${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})")
+        appendLine("设备：${Build.MANUFACTURER} ${Build.MODEL} / Android ${Build.VERSION.RELEASE} (SDK ${Build.VERSION.SDK_INT})")
+        appendLine()
+        appendLine("【问题描述】")
+        appendLine(issue.trim().ifBlank { "（用户未填写问题描述，请结合 summary.txt 与 logs/ 定位）" })
+    }
+
+    /**
+     * 诊断摘要：邮件里最先看的一页。只取最近两次会话，避免把几 MB 日志甩给开发者。
+     * 先给「错误 / 警告 / 关键流程」，再给最后 40 行，足够还原用户点了什么、卡在哪。
+     */
+    private fun diagnosticSummary(context: Context, issue: String): String = buildString {
+        appendLine("连镜 诊断摘要")
+        appendLine("生成时间：${SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date())}")
+        appendLine("版本：${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})")
+        appendLine()
+        appendLine("【用户描述】")
+        appendLine(issue.trim().ifBlank { "（未填写）" })
+        appendLine()
+        val dir = File(context.filesDir, "douk-logs")
+        val sessions = dir.listFiles()
+            ?.filter { it.isFile && it.name.startsWith("session-") && it.length() > 0L }
+            ?.sortedByDescending { it.lastModified() }
+            ?.take(2)
+            .orEmpty()
+        if (sessions.isEmpty()) {
+            appendLine("没有找到会话日志。")
+            return@buildString
+        }
+        sessions.forEachIndexed { index, file ->
+            val lines = runCatching { file.readLines() }.getOrDefault(emptyList())
+            val label = if (index == 0) "本次会话" else "上一次会话"
+            appendLine("══ $label · ${file.name} · ${lines.size} 行 ══")
+            val keyLines = lines.filter { isKeyLogLine(it) }.takeLast(100)
+            appendLine("关键事件（错误 / 警告 / 连接 / 拍摄 / 传输 / 导出，最后 ${keyLines.size} 条）：")
+            if (keyLines.isEmpty()) appendLine("（无）") else keyLines.forEach { appendLine(it) }
+            appendLine()
+            appendLine("最后 40 行原文：")
+            lines.takeLast(40).forEach { appendLine(it) }
+            appendLine()
+        }
+    }
+
+    /** 日志行形如 `11-15 22:19:30.252 W/Scan: NOT_FOUND ...`；优先抓 W/E 与关键流程。 */
+    private fun isKeyLogLine(line: String): Boolean {
+        if (Regex("""\s[WE]/""").containsMatchIn(line)) return true
+        val upper = line.uppercase(Locale.US)
+        return KEY_LOG_WORDS.any { upper.contains(it) }
+    }
+
+    private val KEY_LOG_WORDS = listOf(
+        "ERROR", "WARN", "FAIL", "TIMEOUT", "EXCEPTION", "CRASH", "ANR",
+        "PREFLIGHT", "CONNECT", "DISCONNECT", "PAIR", "HANDSHAKE",
+        "SHUTTER", "CAPTURE", "TRANSFER", "DOWNLOAD", "UPLOAD", "IMPORT", "EXPORT",
+        "LIVE", "LUT", "HDR", "FTP", "PTP", "BLE", "GPS"
+    )
+
     private fun readme(context: Context, stamp: String): String = buildString {
         appendLine("连镜 诊断包")
         appendLine("生成时间：$stamp")
         appendLine("版本：${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})")
         appendLine()
         appendLine("目录说明：")
+        appendLine("- issue.txt  你填写的问题描述与设备/版本信息，和邮件正文一致")
+        appendLine("- summary.txt 本次与上次会话的关键事件、错误警告和最后操作，先看这个")
         appendLine("- logs/      结构化运行日志，每次启动一份，记录连接/传输/图库/蓝牙 GPS 关键事件")
         appendLine("- xlog/      底层文件日志，按天分文件，用于进程异常退出前的最后现场")
         appendLine("- acra/      ACRA 崩溃报告（堆栈、机型、系统、logcat 尾部）")
