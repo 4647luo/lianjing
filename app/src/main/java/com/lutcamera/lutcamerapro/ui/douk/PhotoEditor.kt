@@ -1374,6 +1374,42 @@ internal fun PhotoEditorScreen(
                             Text("HDR", fontSize = 8.sp, color = Color.White)
                         }
                     }
+                    // 画面右上角的 HDR 预览总开关：常驻可见，不用先点进「HDR」工具页才找得到。
+                    // 关掉后预览回 SDR，导出也不写 GainMap；一部分用户就是不要 HDR。
+                    Row(
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(top = 4.dp, end = 2.dp)
+                            .clip(RoundedCornerShape(percent = 50))
+                            .background(EditorPalette.panelRaised.copy(alpha = 0.94f))
+                            .border(
+                                0.9.dp,
+                                if (hdrEnabled) EditorPalette.accent.copy(alpha = 0.6f) else EditorPalette.line,
+                                RoundedCornerShape(percent = 50)
+                            )
+                            .clickable {
+                                val next = !hdrEnabled
+                                hdrEnabled = next
+                                hdrPreview = next
+                                exportHdr = next
+                                hdrPrefs.edit().putBoolean("hdr_on", next).apply()
+                            }
+                            .padding(start = 9.dp, end = 4.dp, top = 2.dp, bottom = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            if (hdrEnabled) "HDR 预览 · 开" else "HDR 预览 · 关",
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = if (hdrEnabled) EditorPalette.accent else EditorPalette.dim
+                        )
+                        StudioSwitch(hdrEnabled, android.os.Build.VERSION.SDK_INT >= 34) { on ->
+                            hdrEnabled = on
+                            hdrPreview = on
+                            exportHdr = on
+                            hdrPrefs.edit().putBoolean("hdr_on", on).apply()
+                        }
+                    }
                 }
 
                 // ---- 底部控制台：一条工具栏 + 一块可滚动参数页 ----

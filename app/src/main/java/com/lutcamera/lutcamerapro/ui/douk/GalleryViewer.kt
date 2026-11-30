@@ -770,11 +770,14 @@ internal fun PhotoViewerScreen(
                             val horizontal = kotlin.math.abs(totalX)
                             val vertical = kotlin.math.abs(totalY)
                             val widthPx = size.width.toFloat()
-                            // 松手：过阈值就把这一张滑出屏幕并真正换图，否则弹回原位
+                            // 松手：过阈值就把这一张滑出屏幕并真正换图，否则弹回原位。
+                            // 轻划也要能换：横向只要划过屏宽约 8%（或 150px 取小值）就算，
+                            // 不再要求拖到 20% 屏宽那么远。
+                            val swipeThreshold = minOf(widthPx * 0.08f, 150f)
                             val swipeDir = when {
                                 zoomed || pointers != 1 || scale > 1.01f -> 0
                                 vertical >= widthPx * 0.2f -> 0
-                                horizontal <= widthPx * 0.2f -> 0
+                                horizontal <= swipeThreshold -> 0
                                 totalX < 0f && nextItem != null -> 1
                                 totalX > 0f && prevItem != null -> -1
                                 else -> 0

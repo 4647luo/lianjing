@@ -32,6 +32,14 @@ internal class HdrBitmapView @JvmOverloads constructor(
 
     private var matrix = Matrix()
     private var lastFrameTag: String? = null
+    /**
+     * 当前是否走「系统 Gainmap 合成」路径。
+     *
+     * 这条路径必须保持 ScaleType.FIT_CENTER、不能碰 imageMatrix —— 一旦设置自定义矩阵，
+     * HWUI 会绕过 Gainmap 合成，屏幕上就只剩 SDR 底图（用户看到的“HDR 没了”）。
+     * 所以缩放/平移改用 View 自身的 scale/translation，不再改 imageMatrix。
+     */
+    private var systemHdr = false
 
     private var gainAlphaCache: Bitmap? = null
     private var gainAlphaSource: java.lang.ref.WeakReference<Bitmap>? = null
@@ -63,6 +71,7 @@ internal class HdrBitmapView @JvmOverloads constructor(
             return
         }
         if (bitmap === bmp) return
+        systemHdr = false
         val old = ownedBitmap
         ownedBitmap = if (own) bmp else null
         bitmap = bmp
@@ -157,8 +166,10 @@ internal class HdrBitmapView @JvmOverloads constructor(
         val old = ownedBitmap
         ownedBitmap = if (own) result else null
         bitmap = result
+        systemHdr = true
         scaleType = ScaleType.FIT_CENTER
         imageMatrix = null
+        scaleX = 1f; scaleY = 1f; translationX = 0f; translationY = 0f; rotation = 0f
         super.setImageBitmap(result)
         if (old != null && old !== result && !old.isRecycled) {
             runCatching { old.recycle() }
@@ -344,6 +355,8 @@ internal class HdrBitmapView @JvmOverloads constructor(
         val old = ownedBitmap
         bitmap = null
         ownedBitmap = null
+        systemHdr = false
+        scaleX = 1f; scaleY = 1f; translationX = 0f; translationY = 0f; rotation = 0f
         // 视图清空后，还在队列里的合成结果一律作废
         bakeSeq++
         lastBakeSig = 0
@@ -356,6 +369,25 @@ internal class HdrBitmapView @JvmOverloads constructor(
     private fun applyTransform() {
         val bmp = bitmap ?: return
         if (bmp.isRecycled || width <= 0 || height <= 0) return
+        if (systemHdr) {
+            // 系统 HDR 路径：继续留在 FIT_CENTER，缩放/平移由 View 属性完成。
+            // 只要碰 imageMatrix，Gainmap 合成就会被 HWUI 跳过。
+            imageMatrix = null
+            scaleType = ScaleType.FIT_CENTER
+            pivotX = width / 2f
+            pivotY = height / 2f
+            scaleX = zoom
+            scaleY = zoom
+            translationX = panX
+            translationY = panY
+            rotation = if (quarter) 90f else 0f
+            return
+        }
+        scaleX = 1f
+        scaleY = 1f
+        translationX = 0f
+        translationY = 0f
+        rotation = 0f
         val bw = if (quarter) bmp.height.toFloat() else bmp.width.toFloat()
         val bh = if (quarter) bmp.width.toFloat() else bmp.height.toFloat()
         val fit = minOf(width / bw, height / bh)
