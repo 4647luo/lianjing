@@ -70,6 +70,7 @@ import androidx.compose.material.icons.rounded.FavoriteBorder
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.MoreHoriz
+import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.Place
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.RotateRight
@@ -83,11 +84,15 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -229,6 +234,18 @@ internal fun PhotoViewerScreen(
     var videoOpen by remember { mutableStateOf(false) }
     // 视频页默认是「播放器」，只有从操作条的「视频 LUT」进来才展开调色面板
     var videoLutMode by remember { mutableStateOf(false) }
+    // 普通播放不再另开弹窗：直接在看图页画面区播，进度条放在底部操作条上方。
+    var inlineVideoFile by remember(item.stableKey) { mutableStateOf<File?>(null) }
+    var inlineVideoStarted by remember(item.stableKey) { mutableStateOf(false) }
+    var inlineVideoPlaying by remember(item.stableKey) { mutableStateOf(false) }
+    var inlineVideoDuration by remember(item.stableKey) { mutableIntStateOf(0) }
+    var inlineVideoPosition by remember(item.stableKey) { mutableIntStateOf(0) }
+    var inlineVideoW by remember(item.stableKey) { mutableIntStateOf(0) }
+    var inlineVideoH by remember(item.stableKey) { mutableIntStateOf(0) }
+    // 播到结尾再点播放时换一个全新的原生播放器（新 TextureView/新 Surface），
+    // 比复用停在 PlaybackCompleted 的 MediaPlayer 可靠。
+    var inlineVideoReplayToken by remember(item.stableKey) { mutableIntStateOf(0) }
+    val inlineVideoRef = remember { arrayOfNulls<InlineVideoView>(1) }
     // 网格里的是 320–400px 的缩略图，全屏要单独加载一张大的，否则放大就糊
     var hd by remember { mutableStateOf<ImageBitmap?>(null) }
     // 当前这张和前后各一张的大图缓存：左右滑时直接拿大图上屏，不再先显示缩略图。
@@ -320,8 +337,45 @@ internal fun PhotoViewerScreen(
     fun playVideo(lutMode: Boolean = false) {
         when (item.origin) {
             "phone", "app" -> {
-                videoLutMode = lutMode
-                videoOpen = true
+                if (lutMode) {
+                    // 「视频 LUT」是另一套工作台（调色 + 导出），仍然走独立页
+                    runCatching { inlineVideoRef[0]?.setPlaying(false) }
+                    inlineVideoPlaying = false
+                    videoLutMode = true
+                    videoOpen = true
+                    return
+                }
+                if (inlineVideoStarted) {
+                    // 已经播到结尾：换一个全新播放器重播，避免复用停在完成态的实例。
+                    if (inlineVideoDuration > 0 &&
+                        inlineVideoPosition >= inlineVideoDuration - 100 &&
+                        !inlineVideoPlaying
+                    ) {
+                        inlineVideoReplayToken++
+                        inlineVideoPosition = 0
+                        inlineVideoPlaying = true
+                        return
+                    }
+                    // 再点一次就暂停/继续
+                    val p = inlineVideoRef[0]
+                    val next = !inlineVideoPlaying
+                    inlineVideoPlaying = next
+                    p?.setPlaying(next)
+                    return
+                }
+                scope.launch {
+                    message = null
+                    val f = withContext(Dispatchers.IO) {
+                        runCatching { resolveVideoFile(context, item) }.getOrNull()
+                    }
+                    if (f == null) {
+                        message = "这个视频还没落到手机里，先点「保存」再播放"
+                    } else {
+                        inlineVideoFile = f
+                        inlineVideoStarted = true
+                        inlineVideoPlaying = true
+                    }
+                }
             }
             else -> message = "相机内视频请先点「保存」存到手机，再播放"
         }
@@ -996,7 +1050,7 @@ internal fun PhotoViewerScreen(
                     Text("原图未加载", fontSize = 13.sp, color = Color.White.copy(alpha = 0.7f))
                 }
 
-                if (item.isVideo && !uiHidden) {
+                if (item.isVideo && !uiHidden && !inlineVideoStarted) {
                     Box(
                         modifier = Modifier
                             .align(Alignment.Center)
@@ -1079,6 +1133,61 @@ internal fun PhotoViewerScreen(
                         androidx.compose.runtime.LaunchedEffect(liveOpen, liveFile) {
                             val v = liveClipRef[0] ?: return@LaunchedEffect
                             if (liveOpen) v.startNow() else v.rewind()
+                        }
+                    }
+                }
+
+                // 普通视频：不另开弹窗，直接叠在画面区里播；底部操作条上方给一条进度卡。
+                if (item.isVideo && inlineVideoStarted && inlineVideoFile != null) {
+                    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+                        val quarter = (rotation % 180f) != 0f
+                        val boxW = if (quarter) maxHeight else maxWidth
+                        val boxH = if (quarter) maxWidth else maxHeight
+                        val vw = inlineVideoW.takeIf { it > 0 } ?: 16
+                        val vh = inlineVideoH.takeIf { it > 0 } ?: 9
+                        val fit = kotlin.math.min(boxW.value / vw, boxH.value / vh)
+                        val fitW = (vw * fit).dp
+                        val fitH = (vh * fit).dp
+                        val viewToken = inlineVideoReplayToken
+                        key(inlineVideoReplayToken) {
+                        AndroidView(
+                            factory = { ctx ->
+                                InlineVideoView(ctx).apply {
+                                    inlineVideoRef[0] = this
+                                    onReady = { duration, w, h ->
+                                        inlineVideoDuration = duration
+                                        inlineVideoW = w
+                                        inlineVideoH = h
+                                    }
+                                    onProgress = { pos, duration ->
+                                        inlineVideoPosition = pos
+                                        if (duration > 0) inlineVideoDuration = duration
+                                    }
+                                    onEnded = {
+                                        // 重播时旧播放器可能还会抛一次完成回调，按 token 丢掉。
+                                        if (viewToken == inlineVideoReplayToken) {
+                                            inlineVideoPlaying = false
+                                            inlineVideoPosition = inlineVideoDuration
+                                        }
+                                    }
+                                    onError = { _, _ ->
+                                        inlineVideoPlaying = false
+                                        message = "这个视频的编码系统解不了，点「视频 LUT」可以试另一条解码链"
+                                    }
+                                }
+                            },
+                            update = { view ->
+                                val f = inlineVideoFile
+                                if (f != null && view.tag != f) {
+                                    view.tag = f
+                                    view.prepare(f)
+                                }
+                                view.setPlaying(inlineVideoPlaying)
+                            },
+                            modifier = Modifier
+                                .align(Alignment.Center)
+                                .size(fitW, fitH)
+                        )
                         }
                     }
                 }
@@ -1229,6 +1338,65 @@ internal fun PhotoViewerScreen(
                         .padding(top = 8.dp, bottom = 22.dp),
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
+                    // 进度卡贴在操作条上方，圆角、半透明，和看图页的悬浮条同一套材质
+                    if (item.isVideo && inlineVideoStarted) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(bottom = 8.dp)
+                                .doukCardSurface(
+                                    shape = RoundedCornerShape(18.dp),
+                                    haze = viewerHaze,
+                                    fillAlpha = 0.86f
+                                )
+                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            IconButton(
+                                onClick = {
+                                    val next = !inlineVideoPlaying
+                                    inlineVideoPlaying = next
+                                    inlineVideoRef[0]?.setPlaying(next)
+                                },
+                                modifier = Modifier.size(32.dp)
+                            ) {
+                                Icon(
+                                    if (inlineVideoPlaying) Icons.Rounded.Pause
+                                    else Icons.Rounded.PlayArrow,
+                                    contentDescription = if (inlineVideoPlaying) "暂停" else "播放",
+                                    tint = DoukColors.textPrimary,
+                                    modifier = Modifier.size(22.dp)
+                                )
+                            }
+                            Text(
+                                videoTimeText(inlineVideoPosition),
+                                fontSize = 11.sp,
+                                color = DoukColors.textSecondary
+                            )
+                            Slider(
+                                value = if (inlineVideoDuration > 0) {
+                                    inlineVideoPosition.toFloat() / inlineVideoDuration
+                                } else 0f,
+                                onValueChange = { v ->
+                                    inlineVideoPosition = (v * inlineVideoDuration).toInt()
+                                },
+                                onValueChangeFinished = {
+                                    inlineVideoRef[0]?.seekTo(inlineVideoPosition)
+                                },
+                                modifier = Modifier.weight(1f),
+                                colors = SliderDefaults.colors(
+                                    thumbColor = DoukColors.textPrimary,
+                                    activeTrackColor = DoukColors.accent,
+                                    inactiveTrackColor = DoukColors.textPrimary.copy(alpha = 0.16f)
+                                )
+                            )
+                            Text(
+                                videoTimeText(inlineVideoDuration),
+                                fontSize = 11.sp,
+                                color = DoukColors.textSecondary
+                            )
+                        }
+                    }
                     Row(
                         modifier = Modifier
                             .doukCardSurface(
@@ -1254,6 +1422,8 @@ internal fun PhotoViewerScreen(
                             label = if (item.isVideo) "视频 LUT" else "编辑",
                             onClick = {
                                 if (item.isVideo) {
+                                    runCatching { inlineVideoRef[0]?.setPlaying(false) }
+                                    inlineVideoPlaying = false
                                     videoLutMode = true
                                     videoOpen = true
                                 } else {

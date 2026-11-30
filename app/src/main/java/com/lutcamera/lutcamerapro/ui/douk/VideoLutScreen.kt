@@ -3,30 +3,41 @@ package com.lutcamera.lutcamerapro.ui.douk
 import android.content.ContentUris
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.Matrix
 import android.graphics.SurfaceTexture
+import android.media.MediaMetadataRetriever
 import android.media.MediaPlayer
 import android.net.Uri
 import android.opengl.GLES30
 import android.opengl.GLSurfaceView
 import android.provider.MediaStore
 import android.view.Surface
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.ArrowBack
@@ -55,7 +66,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -569,6 +584,8 @@ internal fun VideoLutScreen(
                             } else tapped
                             liveStartMs = defaultStart
                             liveEndMs = defaultEnd
+                            runCatching { player?.pause() }
+                            playing = false
                             liveSheet = true
 						}
                         .padding(vertical = 11.dp),
@@ -605,6 +622,7 @@ internal fun VideoLutScreen(
 
         if (liveSheet) {
             LiveClipDialog(
+                file = file,
                 durationMs = durationMs,
                 startMs = liveStartMs,
                 endMs = liveEndMs,
@@ -625,9 +643,10 @@ internal fun VideoLutScreen(
     }
 }
 
-/** 选一段视频转 Live 图：两个滑杆选开始/结束，实时显示时长。 */
+/** 选一段视频转 Live 图：上方循环预览选中片段，下方是整段视频的缩略胶片条。 */
 @Composable
 private fun LiveClipDialog(
+    file: File?,
     durationMs: Int,
     startMs: Int,
     endMs: Int,
@@ -637,11 +656,44 @@ private fun LiveClipDialog(
     onConfirm: () -> Unit
 ) {
     val safeDuration = durationMs.coerceAtLeast(1)
-    val startMin = 0f
-    val startMax = (safeDuration - 500).coerceAtLeast(500).toFloat()
+    val startMax = (safeDuration - 500).coerceAtLeast(1).toFloat()
     val endMin = (startMs + 500).coerceAtMost(safeDuration).toFloat()
-    val endMax = safeDuration.toFloat()
     val selectedSec = ((endMs - startMs).coerceAtLeast(0) / 1000f)
+
+    var thumbs by remember(file, durationMs) { mutableStateOf<List<ClipThumb>>(emptyList()) }
+    var previewPlaying by remember { mutableStateOf(true) }
+    var dragStartHandle by remember { mutableStateOf(true) }
+    var stripWidth by remember { mutableStateOf(1f) }
+    var previewAspect by remember { mutableStateOf(0f) }
+    val previewRef = remember { arrayOfNulls<InlineVideoView>(1) }
+
+    LaunchedEffect(file, durationMs) {
+        thumbs = emptyList()
+        val f = file ?: return@LaunchedEffect
+        withContext(Dispatchers.IO) {
+            buildClipThumbs(f, durationMs) { thumb ->
+                withContext(Dispatchers.Main) {
+                    thumbs = thumbs + thumb
+                }
+            }
+        }
+    }
+    DisposableEffect(Unit) {
+        onDispose {
+            previewRef[0]?.releasePlayer()
+            thumbs.forEach { runCatching { it.bitmap.recycle() } }
+        }
+    }
+    LaunchedEffect(file, startMs, endMs) {
+        val v = previewRef[0] ?: return@LaunchedEffect
+        v.loopStartMs = startMs
+        v.loopEndMs = endMs
+        v.seekTo(startMs)
+    }
+    LaunchedEffect(previewPlaying) {
+        previewRef[0]?.setPlaying(previewPlaying)
+    }
+
     AlertDialog(
         onDismissRequest = onDismiss,
         containerColor = Color(0xFF1B1D1B),
@@ -650,19 +702,177 @@ private fun LiveClipDialog(
         title = { Text("转为 Live 图", fontSize = 16.sp, fontWeight = FontWeight.SemiBold) },
         text = {
             Column {
-                Text(
-                    "选一段画面和声音做成动态照片；建议 3–10 秒，太长文件会很大。",
-                    fontSize = 12.sp,
-                    color = Color.White.copy(alpha = 0.6f)
-                )
-                Spacer(modifier = Modifier.height(14.dp))
+                // 片段预览：循环播 start–end，选哪段先看效果
+                BoxWithConstraints(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(208.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(Color.Black),
+                    contentAlignment = Alignment.Center
+                ) {
+                    if (file != null) {
+                        val aspect = previewAspect
+                        val viewModifier = if (aspect > 0f) {
+                            if (maxWidth.value / maxHeight.value > aspect) {
+                                Modifier.size((maxHeight.value * aspect).dp, maxHeight)
+                            } else {
+                                Modifier.size(maxWidth, (maxWidth.value / aspect).dp)
+                            }
+                        } else {
+                            Modifier.fillMaxSize()
+                        }
+                        AndroidView(
+                            factory = { ctx ->
+                                InlineVideoView(ctx).apply {
+                                    previewRef[0] = this
+                                    previewAspect = 0f
+                                    loopStartMs = startMs
+                                    loopEndMs = endMs
+                                    onReady = { _, w, h ->
+                                        if (w > 0 && h > 0) previewAspect = w.toFloat() / h
+                                        seekTo(startMs)
+                                        setPlaying(previewPlaying)
+                                    }
+                                }
+                            },
+                            update = { view ->
+                                val f = file
+                                if (f != null && view.tag != f) {
+                                    view.tag = f
+                                    view.prepare(f)
+                                }
+                                view.loopStartMs = startMs
+                                view.loopEndMs = endMs
+                                view.setPlaying(previewPlaying)
+                            },
+                            modifier = viewModifier
+                        )
+                    } else {
+                        Text(
+                            "视频还没落到手机里",
+                            fontSize = 12.sp,
+                            color = Color.White.copy(alpha = 0.6f),
+                            modifier = Modifier.align(Alignment.Center)
+                        )
+                    }
+                    Row(
+                        modifier = Modifier
+                            .align(Alignment.BottomStart)
+                            .fillMaxWidth()
+                            .padding(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        IconButton(
+                            onClick = {
+                                previewPlaying = !previewPlaying
+                                previewRef[0]?.setPlaying(previewPlaying)
+                            },
+                            modifier = Modifier
+                                .size(32.dp)
+                                .clip(CircleShape)
+                                .background(Color.Black.copy(alpha = 0.45f))
+                        ) {
+                            Icon(
+                                if (previewPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                                contentDescription = if (previewPlaying) "暂停预览" else "播放预览",
+                                tint = Color.White,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            "${timeText(startMs)} – ${timeText(endMs)} · 循环",
+                            fontSize = 11.sp,
+                            color = Color.White.copy(alpha = 0.85f),
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(50))
+                                .background(Color.Black.copy(alpha = 0.45f))
+                                .padding(horizontal = 8.dp, vertical = 4.dp)
+                        )
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(10.dp))
+
+                // 缩略胶片条：每个格子一分钟刻度，选中的区间高亮，滑条可以精确改边界
+                BoxWithConstraints(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(54.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(Color(0xFF111312))
+                        .onSizeChanged { stripWidth = it.width.toFloat().coerceAtLeast(1f) }
+                        .pointerInput(durationMs) {
+                            detectTapGestures { offset ->
+                                val t = (offset.x / stripWidth * durationMs).toInt()
+                                    .coerceIn(0, maxOf(0, durationMs - 1))
+                                previewRef[0]?.seekTo(t)
+                            }
+                        }
+                        .pointerInput(durationMs, startMs, endMs) {
+                            detectDragGestures(
+                                onDragStart = { offset ->
+                                    val f = offset.x / stripWidth
+                                    dragStartHandle = kotlin.math.abs(f - startMs.toFloat() / safeDuration) <=
+                                        kotlin.math.abs(f - endMs.toFloat() / safeDuration)
+                                },
+                                onDrag = { change, _ ->
+                                    val t = (change.position.x / stripWidth * durationMs).toInt()
+                                    if (dragStartHandle) {
+                                        onStartChanged(t.coerceIn(0, maxOf(0, safeDuration - 500)))
+                                    } else {
+                                        onEndChanged(t.coerceIn(startMs + 500, safeDuration))
+                                    }
+                                },
+                                onDragEnd = { },
+                                onDragCancel = { }
+                            )
+                        }
+                ) {
+                    if (thumbs.isEmpty()) {
+                        Text(
+                            "正在抽帧…",
+                            fontSize = 11.sp,
+                            color = Color.White.copy(alpha = 0.5f),
+                            modifier = Modifier.align(Alignment.Center)
+                        )
+                    } else {
+                        Row(modifier = Modifier.fillMaxSize()) {
+                            thumbs.forEach { thumb ->
+                                val inRange = thumb.atMs in startMs..endMs
+                                Image(
+                                    bitmap = thumb.bitmap.asImageBitmap(),
+                                    contentDescription = null,
+                                    contentScale = ContentScale.Crop,
+                                    alpha = if (inRange) 1f else 0.4f,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .fillMaxHeight()
+                                )
+                            }
+                        }
+                        val total = safeDuration.toFloat()
+                        val left = maxWidth * (startMs / total)
+                        val selWidth = maxWidth * ((endMs - startMs).coerceAtLeast(0) / total)
+                        Box(
+                            modifier = Modifier
+                                .offset(x = left)
+                                .width(selWidth)
+                                .fillMaxHeight()
+                                .border(2.dp, DoukColors.accent, RoundedCornerShape(4.dp))
+                        )
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(10.dp))
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text("开始", fontSize = 12.sp, color = Color.White.copy(alpha = 0.65f),
                         modifier = Modifier.width(40.dp))
                     Slider(
-                        value = startMs.toFloat().coerceIn(startMin, startMax),
+                        value = startMs.toFloat().coerceIn(0f, startMax),
                         onValueChange = { onStartChanged(it.toInt()) },
-                        valueRange = startMin..startMax,
+                        valueRange = 0f..startMax,
                         modifier = Modifier.weight(1f),
                         colors = SliderDefaults.colors(
                             thumbColor = Color.White,
@@ -676,9 +886,9 @@ private fun LiveClipDialog(
                     Text("结束", fontSize = 12.sp, color = Color.White.copy(alpha = 0.65f),
                         modifier = Modifier.width(40.dp))
                     Slider(
-                        value = endMs.toFloat().coerceIn(endMin, endMax),
+                        value = endMs.toFloat().coerceIn(endMin, safeDuration.toFloat()),
                         onValueChange = { onEndChanged(it.toInt().coerceAtLeast(startMs + 500)) },
-                        valueRange = endMin..endMax,
+                        valueRange = endMin..safeDuration.toFloat(),
                         modifier = Modifier.weight(1f),
                         colors = SliderDefaults.colors(
                             thumbColor = Color.White,
@@ -689,21 +899,24 @@ private fun LiveClipDialog(
                     Text(timeText(endMs), fontSize = 11.sp, color = Color.White.copy(alpha = 0.75f))
                 }
                 Text(
-                    "片段长度：${String.format(java.util.Locale.US, "%.1f", selectedSec)} 秒",
+                    "片段长度：${String.format(java.util.Locale.US, "%.1f", selectedSec)} 秒 · 建议 3–10 秒",
                     fontSize = 12.sp,
                     color = DoukColors.accent,
                     fontWeight = FontWeight.Medium
                 )
-                Spacer(modifier = Modifier.height(8.dp))
+                Spacer(modifier = Modifier.height(6.dp))
                 Text(
-                    "封面取片段开头约 0.2 秒的一帧；在「连镜」图库或系统相册里长按照片即可播放。",
+                    "胶片条可点按定位、拖动边界；封面取片段开头约 0.2 秒的一帧。",
                     fontSize = 11.sp,
                     color = Color.White.copy(alpha = 0.4f)
                 )
             }
         },
         confirmButton = {
-            TextButton(onClick = onConfirm, enabled = endMs - startMs >= 500) {
+            TextButton(onClick = {
+                previewRef[0]?.releasePlayer()
+                onConfirm()
+            }, enabled = endMs - startMs >= 500) {
                 Text("生成", color = DoukColors.accent, fontWeight = FontWeight.SemiBold)
             }
         },
@@ -711,6 +924,53 @@ private fun LiveClipDialog(
             TextButton(onClick = onDismiss) { Text("取消", color = Color.White.copy(alpha = 0.7f)) }
         }
     )
+}
+
+private data class ClipThumb(val atMs: Int, val bitmap: android.graphics.Bitmap)
+
+/** 抽 8 个时间点的缩略帧；按视频旋转角转正，避免竖拍视频的胶片全是横的。 */
+private suspend fun buildClipThumbs(
+    file: File,
+    durationMs: Int,
+    onThumb: suspend (ClipThumb) -> Unit
+) {
+    if (durationMs <= 0) return
+    val count = 8
+    val rotation = runCatching {
+        val mmr = MediaMetadataRetriever()
+        try {
+            mmr.setDataSource(file.absolutePath)
+            (mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)
+                ?.toIntOrNull() ?: 0).let { ((it % 360) + 360) % 360 }
+        } finally {
+            runCatching { mmr.release() }
+        }
+    }.getOrDefault(0)
+    val out = ArrayList<ClipThumb>(count)
+    val mmr = MediaMetadataRetriever()
+    try {
+        mmr.setDataSource(file.absolutePath)
+        for (i in 0 until count) {
+            val at = (durationMs.toLong() * i / (count - 1)).toInt()
+            val bmp = runCatching {
+                mmr.getScaledFrameAtTime(
+                    at * 1000L,
+                    MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
+                    160, 96
+                )
+            }.getOrNull() ?: continue
+            val turned = if (rotation == 90 || rotation == 270) {
+                val m = Matrix().apply { postRotate(rotation.toFloat()) }
+                android.graphics.Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, m, true)
+                    .also { runCatching { bmp.recycle() } }
+            } else bmp
+            val thumb = ClipThumb(at, turned)
+            out.add(thumb)
+            onThumb(thumb)
+        }
+    } finally {
+        runCatching { mmr.release() }
+    }
 }
 
 /** 导出参数：分辨率 / 编码 / 质量，跟常见开源剪辑软件的导出面板一个思路。 */
@@ -911,7 +1171,7 @@ private fun timeText(ms: Int): String {
 }
 
 /** 应用内视频直接返回文件；手机相册视频复制到 cache，避免 Uri 权限在解码线程里失效。 */
-private fun resolveVideoFile(context: Context, item: GalleryItem): File? = when (item.origin) {
+internal fun resolveVideoFile(context: Context, item: GalleryItem): File? = when (item.origin) {
     "app" -> GalleryFileOps.locateAppFile(item.fileName)
     "phone" -> {
         val src = ContentUris.withAppendedId(
