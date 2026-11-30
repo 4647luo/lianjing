@@ -858,6 +858,7 @@ internal fun PhotoViewerScreen(
                 val dragging = dragX != 0f
                 val hasHdr = pair != null || pq != null
                 val hdrDialogWindow = (LocalView.current.parent as? DialogWindowProvider)?.window
+                    ?: LocalView.current.hdrTargetWindow()
                 // 系统只有在 HDR 窗口里才会把 Gainmap 和底图合成；不设这个模式，
                 // 标准 ImageView 也只会画出 SDR 底图，看起来就是“HDR 没了”。
                 androidx.compose.runtime.LaunchedEffect(hasHdr, item.stableKey, liveOpen) {

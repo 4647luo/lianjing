@@ -95,48 +95,46 @@ internal class HdrBitmapView @JvmOverloads constructor(
         highlight01: Float? = null
     ) {
         if (base == null) { clear(); return }
-        if (Build.VERSION.SDK_INT >= 34 && base.gainmap == null && gain != null) {
-            val attached = runCatching {
-                attachGainmap(
-                    base, gain,
-                    ratioMaxValue, ratioMinValue, gammaValue,
-                    epsilonSdr, epsilonHdr,
-                    displayRatioFull, minDisplayRatioValue
-                )
-            }
-            com.lutcamera.lutcamerapro.log.DoukLog.i(
-                "HdrView", "GAIN_ATTACH",
-                "result" to (attached.getOrNull() != null),
-                "viewGainmap" to (attached.getOrNull()?.gainmap != null),
-                "err" to (attached.exceptionOrNull()?.let { "${it::class.java.simpleName}:${it.message}" } ?: "-"),
-                "base" to "${base.width}x${base.height}",
-                "gain" to "${gain.width}x${gain.height}",
-                "ratioMax" to ratioMaxValue, "gamma" to gammaValue
-            )
-            if (attached.getOrNull() != null) {
-                val result = attached.getOrNull()!!
-                val old = ownedBitmap
-                ownedBitmap = result
-                bitmap = result
-                // 走标准 Drawable 绘制路径：FIT_CENTER + 不设自定义 Matrix。
-                // Matrix（ScaleType.MATRIX）会让 HWUI 用自己那套 bitmap 变换，
-                // GainMap 合成被跳过，SurfaceFlinger 里就永远不会出现 HDR 图层。
-                scaleType = ScaleType.FIT_CENTER
-                imageMatrix = null
-                super.setImageBitmap(result)
-                if (old != null && old !== result && !old.isRecycled) {
-                    runCatching { old.recycle() }
+        if (Build.VERSION.SDK_INT >= 34 && gain != null) {
+            // 路径一：base 自带 Gainmap（BitmapFactory 解 Ultra HDR 时挂上的），
+            // 或者能把 gain 补挂到 base 副本上 —— 交给系统合成真 HDR。
+            val hdrBase: Bitmap? = if (base.gainmap == null) {
+                val attached = runCatching {
+                    attachGainmap(
+                        base, gain,
+                        ratioMaxValue, ratioMinValue, gammaValue,
+                        epsilonSdr, epsilonHdr,
+                        displayRatioFull, minDisplayRatioValue
+                    )
                 }
-                invalidate()
+                com.lutcamera.lutcamerapro.log.DoukLog.i(
+                    "HdrView", "GAIN_ATTACH",
+                    "result" to (attached.getOrNull() != null),
+                    "viewGainmap" to (attached.getOrNull()?.gainmap != null),
+                    "err" to (attached.exceptionOrNull()?.let { "${it::class.java.simpleName}:${it.message}" } ?: "-"),
+                    "base" to "${base.width}x${base.height}",
+                    "gain" to "${gain.width}x${gain.height}",
+                    "ratioMax" to ratioMaxValue, "gamma" to gammaValue
+                )
+                attached.getOrNull()
+            } else {
+                base
+            }
+            if (hdrBase != null) {
+                // attachGainmap 出来的是我们新建的副本，可以回收；base 自带 Gainmap 时
+                // 这张图还归调用方（导出、切图要用），不能当成自己的位图回收掉。
+                showSystemHdr(hdrBase, own = hdrBase !== base)
                 return
             }
+            com.lutcamera.lutcamerapro.log.DoukLog.w(
+                "HdrView", "GAIN_ATTACH_FAIL_BAKE",
+                "base" to "${base.width}x${base.height}"
+            )
         }
-        // Android 14 以下系统压根没有 Gainmap 合成：只显示底图的话，编辑器预览
-        // 和「导出文件在 App 里的样子」就是两副面孔（一个提亮过、一个原样）。
-        // 这里自己把增益按导出写进 XMP 的同一套参数烘进底图，
-        // 预览 / 查看器 / 导出从此用同一份数学。合成放到后台线程，
-        // 主线程只负责上屏，拖动滑杆时不会因为一次离屏渲染掉帧。
-        if (gain != null && Build.VERSION.SDK_INT < 34 && !gain.isRecycled && !base.isRecycled) {
+        // Android 14 以下系统压根没有 Gainmap 合成；Android 14 上如果 Gainmap 挂不上
+        // （部分 ROM 校验失败 / 尺寸不合法），也只显示底图的话 HDR 看起来就是“没了”。
+        // 这里统一把人眼可见的增益烘进底图：预览 / 查看器 / 导出用同一份数学。
+        if (gain != null && !gain.isRecycled && !base.isRecycled) {
             val sig = System.identityHashCode(base) * 31 + System.identityHashCode(gain) * 17 +
                 ratioMaxValue.hashCode() * 7 + gammaValue.hashCode() * 3 +
                 (highlight01 ?: 0.8f).hashCode()
@@ -148,6 +146,29 @@ internal class HdrBitmapView @JvmOverloads constructor(
             }
         }
         setBitmap(base)
+    }
+
+    /**
+     * 走标准 Drawable 绘制路径：FIT_CENTER + 不设自定义 Matrix。
+     * Matrix（ScaleType.MATRIX）会让 HWUI 用自己那套 bitmap 变换，
+     * GainMap 合成被跳过，SurfaceFlinger 里就永远不会出现 HDR 图层。
+     */
+    private fun showSystemHdr(result: Bitmap, own: Boolean) {
+        val old = ownedBitmap
+        ownedBitmap = if (own) result else null
+        bitmap = result
+        scaleType = ScaleType.FIT_CENTER
+        imageMatrix = null
+        super.setImageBitmap(result)
+        if (old != null && old !== result && !old.isRecycled) {
+            runCatching { old.recycle() }
+        }
+        invalidate()
+        com.lutcamera.lutcamerapro.log.DoukLog.i(
+            "HdrView", "HDR_SYSTEM_SHOW",
+            "size" to "${result.width}x${result.height}",
+            "gainmap" to (result.gainmap != null)
+        )
     }
 
     /**

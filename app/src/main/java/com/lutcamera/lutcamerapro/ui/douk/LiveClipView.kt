@@ -120,13 +120,16 @@ class LiveClipView(context: Context) : FrameLayout(context) {
         if (preparedPath == null) return
         runCatching {
             if (p.currentPosition > 0) p.seekTo(0)
+            // 预跑阶段一律静音：手指只是划过、或长按没到 300ms，都不该出声。
+            p.setVolume(0f, 0f)
             if (!p.isPlaying) p.start()
         }
     }
 
-    /** 让画面可见（长按判定通过时调用）。 */
+    /** 让画面可见（长按判定通过时调用）。到这一步才算用户真的要播放，这时才开声音。 */
     fun reveal() {
         visible = true
+        runCatching { player?.setVolume(1f, 1f) }
         if (firstFrame) texture.alpha = 1f
     }
 
@@ -145,6 +148,7 @@ class LiveClipView(context: Context) : FrameLayout(context) {
             runCatching {
                 player?.let {
                     if (it.isPlaying) it.pause()
+                    it.setVolume(0f, 0f)
                     it.seekTo(0)
                 }
             }
@@ -209,6 +213,9 @@ class LiveClipView(context: Context) : FrameLayout(context) {
         runCatching {
             mp.setSurface(Surface(surfaceTexture))
             mp.setDataSource(path)
+            // 从 prepare 开始就静音，直到 reveal() 才恢复。否则预加载空跑那 200ms
+            // 会把 Live 片段的声音放出来，用户只是在图库里划到这张图就会听见声音。
+            mp.setVolume(0f, 0f)
             mp.setOnVideoSizeChangedListener { _, w, h ->
                 videoWidth = w
                 videoHeight = h
@@ -240,6 +247,7 @@ class LiveClipView(context: Context) : FrameLayout(context) {
             mp.setOnCompletionListener {
                 // 播完不要 release：保留解码器，下一次长按还能马上起
                 runCatching { it.seekTo(0) }
+                runCatching { it.setVolume(0f, 0f) }
                 texture.alpha = 0f
                 visible = false
                 firstFrame = false

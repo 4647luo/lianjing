@@ -416,6 +416,13 @@ internal fun PhotoEditorScreen(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
+    // HDR 总开关：一部分用户明确不要 HDR（不想高光溢出、只想存普通 SDR）。
+    // 状态落盘，下次打开编辑器沿用同一次选择；关掉时预览和导出同时回 SDR。
+    val hdrPrefs = remember {
+        context.getSharedPreferences("douk_editor", android.content.Context.MODE_PRIVATE)
+    }
+    var hdrEnabled by remember { mutableStateOf(hdrPrefs.getBoolean("hdr_on", true)) }
+
     var state by remember { mutableStateOf(EditState()) }
     var undoStack by remember { mutableStateOf(listOf(EditState())) }
     var undoIndex by remember { mutableStateOf(0) }
@@ -443,7 +450,7 @@ internal fun PhotoEditorScreen(
     val compactTools = LocalConfiguration.current.screenHeightDp < 700
     // 手机竖屏要同时放下滑杆和调节分组按钮；工具区太矮会把下面一排按钮挤出屏幕。
     val toolsHeight = if (compactTools) 324.dp else 356.dp
-    var hdrPreview by remember(item.stableKey) { mutableStateOf(initialHdrPreview) }
+    var hdrPreview by remember(item.stableKey) { mutableStateOf(initialHdrPreview && hdrEnabled) }
     var hdrPreviewLayer by remember(item.stableKey) { mutableStateOf<HdrPreviewLayer?>(null) }
     var hdrPreviewBitmap by remember(item.stableKey) { mutableStateOf<Bitmap?>(null) }
     // 真 HDR 预览：底图（SDR 调色）+ GainMap 交给系统合成，屏幕高光才能真的超过 SDR 白点。
@@ -537,7 +544,7 @@ internal fun PhotoEditorScreen(
     // RAW 编辑出来的结果默认就带 HDR 效果（用户要求 RAW 导出直接是 HDR）
     // HDR 面板已经精简成「一个强度滑块」，导出默认跟着预览一起带 HDR，
     // 否则又会出现「预览是 HDR、导出是普通 SDR」的两副面孔。
-    var exportHdr by remember(item.stableKey) { mutableStateOf(true) }
+    var exportHdr by remember(item.stableKey) { mutableStateOf(hdrEnabled) }
     val showGrid = remember { DoukPrefs.editorGrid }
     val canCompare = remember { DoukPrefs.editorCompare }
     val previewSide = remember { DoukPrefs.editorPreview }
@@ -599,7 +606,7 @@ internal fun PhotoEditorScreen(
         } ?: return@LaunchedEffect
         if (loaded.asAndroidBitmap() !== editSource?.asAndroidBitmap()) editSource = loaded
         // 切到 RAW 源时默认打开 HDR 导出：RAW 的高光细节本身就是为了 Ultra HDR 用的。
-        if (srcFormat in rawExts && android.os.Build.VERSION.SDK_INT >= 34) exportHdr = true
+        if (srcFormat in rawExts && android.os.Build.VERSION.SDK_INT >= 34 && hdrEnabled) exportHdr = true
     }
 
     // 预览底座只缩一次：快速档与高清档各缓存一张，拖动时不再从原图重复缩放
@@ -1057,7 +1064,8 @@ internal fun PhotoEditorScreen(
         LaunchedEffect(hdrPreview) {
             val parent = dialogView.parent
             val provider = parent as? DialogWindowProvider
-            val window = provider?.window
+            // Dialog 里父链拿不到 provider 时退回 Activity.window，别让 HDR 模式永远设不上
+            val window = provider?.window ?: dialogView.hdrTargetWindow()
             com.lutcamera.lutcamerapro.log.DoukLog.i(
                 "PhotoEditor", "HDR_WINDOW parent=${parent?.javaClass?.name} " +
                     "provider=${provider != null} window=${window != null} mode=${window?.colorMode}"
@@ -1115,20 +1123,35 @@ internal fun PhotoEditorScreen(
                                 fontWeight = FontWeight.SemiBold,
                                 color = EditorPalette.text
                             )
-                            if (hdrPreview) {
+                            // 顶部常驻 HDR 总开关：不进 HDR 面板也能一眼看到状态、一键关掉。
+                            // 关掉后预览走 SDR、导出也不写 GainMap，满足「不要 HDR」的用户。
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(5.dp))
+                                    .background(
+                                        if (hdrEnabled) EditorPalette.accentSoft
+                                        else EditorPalette.panelRaised
+                                    )
+                                    .border(
+                                        0.8.dp,
+                                        if (hdrEnabled) EditorPalette.accent
+                                        else EditorPalette.line,
+                                        RoundedCornerShape(5.dp)
+                                    )
+                                    .clickable {
+                                        val next = !hdrEnabled
+                                        hdrEnabled = next
+                                        hdrPreview = next
+                                        exportHdr = next
+                                        hdrPrefs.edit().putBoolean("hdr_on", next).apply()
+                                    }
+                                    .padding(horizontal = 5.dp, vertical = 1.5.dp)
+                            ) {
                                 Text(
-                                    "HDR",
+                                    if (hdrEnabled) "HDR 开" else "HDR 关",
                                     fontSize = 8.sp,
                                     fontWeight = FontWeight.Bold,
-                                    color = EditorPalette.accent,
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(4.dp))
-                                        .border(
-                                            0.8.dp,
-                                            EditorPalette.accent.copy(alpha = 0.55f),
-                                            RoundedCornerShape(4.dp)
-                                        )
-                                        .padding(horizontal = 4.dp, vertical = 1.dp)
+                                    color = if (hdrEnabled) EditorPalette.accent else EditorPalette.dim
                                 )
                             }
                         }
@@ -1413,7 +1436,7 @@ internal fun PhotoEditorScreen(
                                             hdrColor = 50f,
                                             hdrWarmth = 0f
                                         ))
-                                        hdrPreview = true
+                                        hdrPreview = hdrEnabled
                                     }
                                     .padding(horizontal = 7.dp, vertical = 4.dp)
                             )
@@ -1424,7 +1447,8 @@ internal fun PhotoEditorScreen(
                                     .background(EditorPalette.panelRaised)
                                     .clickable(enabled = !state.isPristine) {
                                         push(EditState())
-                                        hdrPreview = false
+                                        // 重置回默认状态：开着的继续开，关掉的保持关
+                                        hdrPreview = hdrEnabled
                                     }
                                     .padding(horizontal = 9.dp, vertical = 4.dp),
                                 verticalAlignment = Alignment.CenterVertically,
@@ -1520,8 +1544,9 @@ internal fun PhotoEditorScreen(
                                                 if (isHdrStrength) "${it.roundToInt()}%" else formatAdjust(it)
                                             },
                                             onLive = { v ->
-                                                // 一拖 HDR 强度就自动打开 HDR 预览，否则像拖了没反应
-                                                if (isHdrStrength) hdrPreview = true
+                                                // 一拖 HDR 强度就自动打开 HDR 预览，否则像拖了没反应；
+                                                // 但用户明确关掉了 HDR 总开关时不要偷偷打开。
+                                                if (isHdrStrength && hdrEnabled) hdrPreview = true
                                                 live(activeAdjust.set(state, v))
                                             },
                                             onCommit = { commit() }
@@ -1582,8 +1607,11 @@ internal fun PhotoEditorScreen(
                                     "优先复用原片 GainMap"
                                 },
                                 onPreview = {
+                                    // 面板里的开关与顶部总开关联动：关掉即预览和导出都不写 HDR
                                     hdrPreview = it
                                     exportHdr = it
+                                    hdrEnabled = it
+                                    hdrPrefs.edit().putBoolean("hdr_on", it).apply()
                                 },
                                 onExport = { exportHdr = it },
                                 onStateLive = { live(it) },
@@ -1601,8 +1629,11 @@ internal fun PhotoEditorScreen(
                     StudioToolBar(tab) { name ->
                         tab = name
                         if (name == "HDR") {
-                            hdrPreview = true
-                            if (android.os.Build.VERSION.SDK_INT >= 34) exportHdr = true
+                            // 总开关关着时，点进 HDR 页只是看参数，不强制把 HDR 重新打开
+                            if (hdrEnabled) {
+                                hdrPreview = true
+                                if (android.os.Build.VERSION.SDK_INT >= 34) exportHdr = true
+                            }
                         }
                         if (name == "调节" && ADJUSTS.none { it.label == activeAdjust.label }) {
                             activeAdjust = ADJUSTS.first()
