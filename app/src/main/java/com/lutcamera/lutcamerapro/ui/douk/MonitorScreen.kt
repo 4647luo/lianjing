@@ -351,15 +351,28 @@ fun MonitorFullscreen(state: DoukState) {
         delay(1200)
         if (!state.vm.ptpClient.isLiveViewActive.value) state.vm.startPreview()
         var lastFrame: Bitmap? = null
+        var everHadFrame = false
         var stalled = 0
+        var restarts = 0
         while (isActive && state.previewFullscreen) {
             delay(2500)
             val now = latestFrame
+            if (now != null && now !== lastFrame) everHadFrame = true
             if (now === lastFrame) {
                 stalled++
                 if (stalled >= 2 && state.isConnected) {
+                    // 取景协程已经结束（0x9201 被机身拒了）：再点也没用，别再每 5 秒排队。
+                    if (!state.vm.ptpClient.isLiveViewActive.value) break
+                    // 从来没出过画面：给机身 10 秒，之后停手，让用户点「接管相机」。
+                    if (!everHadFrame) {
+                        if (stalled >= 4) break
+                        continue
+                    }
+                    // 出过画面又卡住：最多自动重启 2 次。
+                    if (restarts >= 2) break
+                    restarts++
                     state.vm.stopPreview()
-                    delay(500)
+                    delay(600)
                     state.vm.startPreview()
                     stalled = 0
                 }

@@ -1264,6 +1264,8 @@ class NikonViewModel : ViewModel() {
             if (!silent) lastParamMessage = "相机未连接，无法刷新参数"
             return
         }
+        // 主动刷新 = 给描述符一次新机会：清掉上一次的熔断计数。
+        resetPropDescCircuit()
         viewModelScope.launch(Dispatchers.IO) {
             runCatching { syncCameraPropOptions() }
             runCatching { refreshExtendedProps() }
@@ -1275,6 +1277,25 @@ class NikonViewModel : ViewModel() {
             }
         }
     }
+
+    private var extendedRefreshJob: Job? = null
+
+    /**
+     * 控制页进入时补读属性。必须跑在 viewModelScope 上：
+     * 以前挂在 ControlScreen 的 LaunchedEffect 里，用户一离开控制页（去监视/图库），
+     * Compose 就把协程取消，一连串属性描述全部记成 0x0000「The coroutine scope left the composition」，
+     * 界面留下一片「相机未上报」。
+     */
+    fun requestExtendedPropsRefresh() {
+        if (!isConnected) return
+        if (extendedRefreshJob?.isActive == true) return
+        extendedRefreshJob = viewModelScope.launch(Dispatchers.IO) {
+            runCatching { refreshExtendedProps() }
+        }
+    }
+
+    /** 还有「相机未上报」的项时，才值得在连接后补一轮。 */
+    fun needsPropRefill(): Boolean = isConnected && extendedPropsMissing()
 
     // 相机拨盘/机身菜单改动后，App 里显示的参数也要跟着变。
     // 这里只轮询「当前值」，不再每轮拉一遍完整 descriptor，避免把 PTP 和取景拖慢。
@@ -1967,13 +1988,12 @@ class NikonViewModel : ViewModel() {
                     prepareTransfer = prepareTransfer,
                     force = force
                 )
-                
+
                 withContext(Dispatchers.Main) {
                     storageFiles.clear()
                     storageMessage = ptpClient.storageStatus
                     storageFiles.addAll(realList)
                     storageHasMore = ptpClient.storageHasMore
-                    isLoadingStorageFiles = false
                     storagePage = 0
                     if (realList.isEmpty()) {
                         addLogInner("Storage retrieved, no photos found or retrieval failed")
@@ -1986,11 +2006,19 @@ class NikonViewModel : ViewModel() {
                     // 持久化队列里还有等待任务：文件列表已就绪，开始续传。
                     if (TransferCenter.hasWaiting()) resumePendingTransfers()
                 }
+            } catch (e: CancellationException) {
+                // 离开页面/重连会把协程取消：这是正常中止，不能当成失败，也不能吞掉取消信号。
+                throw e
             } catch (e: Exception) {
                 withContext(Dispatchers.Main) {
-                    isLoadingStorageFiles = false
                     storageMessage = "图库读取失败：${e.message ?: "请重新连接后重试"}"
                     addLogInner("⚠️ 图库加载异常: ${e.message}")
+                }
+            } finally {
+                // 关键：取消/超时/异常都必须复位，否则这一项会永久停在 true，
+                // 之后每次 loadCameraPhotos 都在第一行被挡回去，界面就是「图库不加载」。
+                withContext(NonCancellable + Dispatchers.Main) {
+                    isLoadingStorageFiles = false
                 }
             }
         }
@@ -3171,13 +3199,47 @@ class NikonViewModel : ViewModel() {
         return false
     }
 
+    /**
+     * 连续读不到描述符就熔断：尼康只对 20 来个属性给描述符，其余注定回 0x2006/0x200F。
+     * 以前遇到这种机身会把 30 多条逐条等满超时，单线程命令队列被占一分钟，
+     * 图库和取景全排在后面——表现就是「连上了，但图库不加载、遥控不出画面」。
+     * 连续 4 条读不到就结束本轮，等下一条用户主动刷新或重新连接再试。
+     */
+    private var descFailStreak = 0
+    private var descCircuitOpen = false
+    private val descFailLimit = 4
+
     private suspend fun descOrNull(prop: Int): NikonPtpClient.PropDesc? {
+        if (descFailStreak >= descFailLimit) {
+            if (!descCircuitOpen) {
+                descCircuitOpen = true
+                com.lutcamera.lutcamerapro.log.DoukLog.w(
+                    "Prop", "DESC_CIRCUIT_OPEN", "streak" to descFailStreak, "prop" to "0x%04X".format(prop)
+                )
+            }
+            return null
+        }
         val first = runCatching { ptpClient.fetchPropDesc(prop.toShort()) }
-        first.getOrNull()?.let { return it }
-        // 超时就不重试了：机身正忙，每条 8 秒再等一轮只会让整场会话都在读属性
-        if (first.exceptionOrNull()?.isTimeoutError() == true) return null
+        first.getOrNull()?.let {
+            descFailStreak = 0
+            descCircuitOpen = false
+            return it
+        }
+        // 超时就不重试了：机身正忙，再等一轮只会让整场会话都在读属性
+        if (first.exceptionOrNull()?.isTimeoutError() == true) {
+            descFailStreak++
+            return null
+        }
         kotlinx.coroutines.delay(220)
-        return runCatching { ptpClient.fetchPropDesc(prop.toShort()) }.getOrNull()
+        val second = runCatching { ptpClient.fetchPropDesc(prop.toShort()) }.getOrNull()
+        if (second == null) descFailStreak++ else { descFailStreak = 0; descCircuitOpen = false }
+        return second
+    }
+
+    /** 复位的唯一入口：用户点「刷新相机参数」或重新连接时，重新给描述符一次机会。 */
+    private fun resetPropDescCircuit() {
+        descFailStreak = 0
+        descCircuitOpen = false
     }
 
     /**

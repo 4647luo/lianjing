@@ -110,9 +110,11 @@ fun ControlScreen(
     var quickPreviewName by remember { mutableStateOf("") }
     var lastSeenCapture by remember { mutableStateOf(state.vm.lastCapturedBitmap) }
     var lastPreviewName by remember { mutableStateOf<String?>(null) }
-    // 每次进控制页补读一次相机属性，刚连上时漏读的档位会在这里补回来
+    // 每次进控制页补读一次相机属性，刚连上时漏读的档位会在这里补回来。
+    // 必须交给 ViewModel 的协程：挂在 LaunchedEffect 上时，一离开控制页就会取消整串
+    // 属性描述读取，日志里留下一片「The coroutine scope left the composition」。
     LaunchedEffect(Unit) {
-        if (state.isConnected) runCatching { state.vm.refreshExtendedProps() }
+        state.vm.requestExtendedPropsRefresh()
     }
     LaunchedEffect(state.vm.lastCapturedBitmap) {
         val latest = state.vm.lastCapturedBitmap

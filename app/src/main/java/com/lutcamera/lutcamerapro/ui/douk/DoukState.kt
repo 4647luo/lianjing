@@ -1337,11 +1337,15 @@ class DoukState(
                             val name = vm.cameraModel.takeIf { it.isNotBlank() && it != "相机未上报" } ?: "相机"
                             lastHint = "已连接：$name"
                         }
-                        // 刚连上的头一轮属性读取常撞在机身忙（大量「相机未上报」），
-                        // 等 2 秒再补一轮，把没读到的项填上。
+                        // 刚连上的头一轮属性读取常撞在机身忙（大量「相机未上报」）。
+                        // 只有确实还缺项时才补一轮，并且等 6 秒、避开取景和图库枚举：
+                        // 无条件每 2 秒重读一遍 30 多条描述符，会把单线程队列排到几分钟，
+                        // 用户看到的就是「图库不加载、监视一直黑屏」。
                         ioScope.launch {
-                            delay(2_000)
-                            if (isConnected) {
+                            delay(6_000)
+                            if (isConnected && vm.needsPropRefill() &&
+                                !vm.ptpClient.isLiveViewActive.value && !vm.isLoadingStorageFiles
+                            ) {
                                 vm.refreshCameraParams(silent = true)
                                 vm.refreshBodyStatus()
                             }
@@ -1349,14 +1353,18 @@ class DoukState(
                     }
                 }
                 if (connected && !wasConnected && DoukPrefs.galleryCameraPreload &&
-                    cameraPhotos.isEmpty() && !vm.isLoadingStorageFiles
+                    cameraPhotos.isEmpty() && !vm.isLoadingStorageFiles &&
+                    !vm.ptpClient.isLiveViewActive.value
                 ) {
                     // 连接瞬间先让属性同步和取景把单线程命令队列用掉：机身一次只处理一条事务，
                     // 三方同时抢的结果就是「连上一次，图库/监视/控制全不能用」。
                     // 预读延后 3 秒、只取 12 张，且不走 AdvancedTransfer；进图库再按页补。
                     ioScope.launch {
                         delay(3_000)
-                        if (isConnected) loadCameraPhotos(count = 12, prepareTransfer = false)
+                        // 用户这时已经在监视页就别抢通道：图库进页面时会自己按页读。
+                        if (isConnected && !vm.ptpClient.isLiveViewActive.value) {
+                            loadCameraPhotos(count = 12, prepareTransfer = false)
+                        }
                     }
                 }
                 if (connected && !wasConnected && DoukPrefs.lockedOnly && DoukPrefs.lockedAutoImport) {
@@ -2294,10 +2302,10 @@ class DoukState(
     // 枚举目录很便宜（只回句柄），真正贵的是逐张读 ObjectInfo：一次 4000 张等于连发
     // 4000 条 PTP 事务，机身队列被塞满后属性轮询全部超时，整场会话被判掉线。
     // 所以按页读，下拉再扩大窗口。
-    fun loadCameraPhotos(count: Int = DoukPrefs.galleryPageSize, prepareTransfer: Boolean = true) =
+    fun loadCameraPhotos(count: Int = DoukPrefs.galleryPageSize, prepareTransfer: Boolean = false) =
         vm.loadStoragePhotos(prepareTransfer = prepareTransfer, count = count.coerceAtMost(600))
-    /** 用户主动刷新时才强制重枚举；进图库复用会话内缓存 */
-    fun refreshCameraPhotos() = vm.loadStoragePhotos(prepareTransfer = true, force = true)
+    /** 用户主动刷新时才强制重枚举；进图库复用会话内缓存。默认不发 0x9010，避免每次打开都多一条慢命令。 */
+    fun refreshCameraPhotos() = vm.loadStoragePhotos(prepareTransfer = false, force = true)
     val cameraPhotosHasMore: Boolean get() = vm.storageHasMore
 
     val storageMessage: String get() = vm.storageMessage
