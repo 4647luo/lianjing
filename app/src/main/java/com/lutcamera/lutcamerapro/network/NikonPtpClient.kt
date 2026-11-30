@@ -144,6 +144,8 @@ class NikonPtpClient {
         @Volatile var eventsAvailable: Boolean = true
         /** 相机在 Init_Command_Ack 里给的会话号，重开事件通道要带上同一个。 */
         @Volatile var sessionId: Int = 0
+        /** 握手拿到机身型号后填入；未填时按通用档案处理。 */
+        @Volatile var protocol: NikonProtocolProfile = NikonProtocols.GENERIC
         val label = UUID.randomUUID().toString().take(8)
         fun record(channel: String): (String, ByteArray) -> Unit = { direction, bytes -> trace?.packet("$label/$channel", direction, bytes) }
         fun send(socket: Socket, channel: String, bytes: ByteArray) {
@@ -249,6 +251,13 @@ class NikonPtpClient {
     val connectionStage = _connectionStage.asStateFlow()
     private val _cameraLabel = MutableStateFlow("")
     val cameraLabel = _cameraLabel.asStateFlow()
+
+    /**
+     * 当前会话采用的协议档案。连上后按机身型号解析，未登记机型自动落到通用档案；
+     * 断开后回到通用，避免上一台机型的特例影响下一台。
+     */
+    private val _protocol = MutableStateFlow(NikonProtocols.GENERIC)
+    val protocol = _protocol.asStateFlow()
     // 相机只给「待配对」最小能力集时置 true：这不是连接失败，而是还没完成机身配对
     private val _pairingRequired = MutableStateFlow(false)
     val pairingRequired = _pairingRequired.asStateFlow()
@@ -643,6 +652,13 @@ class NikonPtpClient {
                 c.pollEvents = 0x90c7 in device.operations
                 trace?.note("${c.label} CAPABILITIES restricted=${c.restricted} operations=${device.operations.joinToString { "0x" + it.toString(16) }} properties=${device.properties.joinToString { "0x" + it.toString(16) }}")
                 _cameraLabel.value = "${device.model} · ${device.firmware}"
+                // 按机身自报型号选协议档案；没登记的型号落到通用档案，不猜。
+                val profile = NikonProtocols.of(device.model)
+                _protocol.value = profile
+                DoukLog.i("NikonPtp", "PROTOCOL_SELECT", "id" to profile.id, "model" to device.model,
+                    "transfer" to profile.transfer.name, "liveView" to profile.liveViewFrame.name,
+                    "note" to profile.note)
+                c.protocol = profile
                 sensorSizeForModel(device.model).let { (w, h) ->
                     sensorWidthPx = w
                     sensorHeightPx = h
@@ -876,6 +892,7 @@ class NikonPtpClient {
             _metrics.value = LiveMetrics()
             _connectionStage.value = "未连接"
             _cameraLabel.value = ""
+            _protocol.value = NikonProtocols.GENERIC
             storageCache = null
         }
     }
@@ -1406,8 +1423,12 @@ class NikonPtpClient {
             var retries = 0
             var reactivations = 0
             var badImages = 0
-            // Z 系优先 0x9428（GetLiveViewImageEx），老机型或返回非 OK 时回落 0x9203
-            var frameCommand = 0x9428
+            // 取图命令按机型档案选：Z 系优先 0x9428（GetLiveViewImageEx），
+            // 档案标为 LEGACY_ONLY 的机身（单反、Nikon 1 等）直接用 0x9203。
+            var frameCommand = when (c.protocol.liveViewFrame) {
+                LiveViewFrameOp.LEGACY_ONLY -> 0x9203
+                LiveViewFrameOp.EX_THEN_LEGACY -> 0x9428
+            }
             while (isActive && connection === c && _isLiveViewActive.value) {
                 val start = System.nanoTime()
                 val result = operation(frameCommand, expected = c)
@@ -1452,7 +1473,10 @@ class NikonPtpClient {
                     }
                     0xa00b -> {
                         if (++reactivations > 3) throw IOException("相机无法保持取景状态")
-                        if (frameCommand == 0x9203) {
+                        // 只有支持 0x9428 的档案才升级命令；LEGACY_ONLY 的机身升上去只会再被拒一次
+                        if (frameCommand == 0x9203 &&
+                            c.protocol.liveViewFrame != LiveViewFrameOp.LEGACY_ONLY
+                        ) {
                             frameCommand = 0x9428
                             continue
                         }
@@ -2508,8 +2532,8 @@ class NikonPtpClient {
             if (wasLiveView) {
                 stopForStorage(storageConnection)
             }
-            if (prepareTransfer && _cameraLabel.value.startsWith("Z 30")) {
-                activeListener?.onLog("Z 30 上无参数 AdvancedTransfer 已实测返回 0x2006；直接重读已标记照片")
+            if (prepareTransfer && _protocol.value.transfer == TransferPolicy.SKIP_NO_PARAM) {
+                activeListener?.onLog("${_protocol.value.label} 上无参数 AdvancedTransfer 会被拒，跳过这一条直接读列表")
             } else if (prepareTransfer) {
                 storageStatus = "正在启动尼康传输流程"
                 val transfer = operation(0x9010, expected = storageConnection)
