@@ -319,6 +319,19 @@ fun GalleryScreen(
     var showSourceMenu by remember { mutableStateOf(false) }
     var showTransfers by remember { mutableStateOf(false) }
     val transferRecords by TransferCenter.records.collectAsStateWithLifecycle()
+    // 后台续传（上次退出没传完、重连后自动接着传）不经过本页的批量保存逻辑，但文件已经落盘。
+    // 盯住「已完成」数量：一变就让应用内图库重扫，免得停在这一页只看到旧网格，
+    // 非要退出重进或下拉才出现新图。
+    var completedTransfers by remember { mutableStateOf(0) }
+    LaunchedEffect(transferRecords) {
+        val done = transferRecords.count { it.status == TransferStatus.COMPLETED }
+        if (done > completedTransfers) {
+            completedTransfers = done
+            state.galleryRefreshTick++
+        } else if (done < completedTransfers) {
+            completedTransfers = done
+        }
+    }
     var previewItem by remember { mutableStateOf<GalleryItem?>(null) }
     var galleryView by remember { mutableStateOf(GalleryView.PHOTOS) }
     var showViewSwitch by remember { mutableStateOf(false) }
@@ -1626,9 +1639,20 @@ private fun ThumbCell(
     // 每格只观察自己那份状态：别的格子加载完不会让这一格重组。
     // 缩略图被 LRU 淘汰时状态会变回 null，这里跟着重新拉一次。
     val bitmap = GalleryThumbCache.stateOf(item.stableKey).value
+    // 【N-Link 对齐】失败重试：loader 返回 null（拉取失败/超时）时带退避重试，
+    // 最多 3 次；否则 key 不变 LaunchedEffect 不再触发，该格子永远空白。
     LaunchedEffect(item.stableKey, bitmap != null) {
         if (bitmap == null) {
-            GalleryDecodeGate.withPermit { loader() }?.let { GalleryThumbCache.put(item.stableKey, it) }
+            var attempt = 0
+            while (attempt < 3) {
+                val loaded = GalleryDecodeGate.withPermit { loader() }
+                if (loaded != null) {
+                    GalleryThumbCache.put(item.stableKey, loaded)
+                    break
+                }
+                attempt++
+                if (attempt < 3) delay(600L * attempt)  // 600ms / 1.2s 退避，避免失败风暴
+            }
         }
     }
     // Live 图角标：探测只读文件头 128KB，结果会被 LivePhoto 缓存，滚动复用不会重复读

@@ -68,19 +68,12 @@ class NikonPtpClient {
          * 机身热点模式下这几条要遍历存储卡，照片多的时候一条能跑十几秒；
          * 给 12 秒只会得到一片「Read timed out」，用户看到的就是「连上了但图库全不能用」。
          */
-        private const val QUERY_OP_TIMEOUT_MS = 15_000L
+        private const val QUERY_OP_TIMEOUT_MS = 45_000L
         /**
          * 单条属性描述 / 属性值读取的超时。这几条只是「补一次界面档位」，
          * 机身忙时不值得占用单线程命令队列 45 秒；放弃本条，下一轮再补。
          */
-        private const val PROP_QUERY_TIMEOUT_MS = 3_000L
-        /**
-         * 图库枚举单条命令（GetStorageIDs / GetObjectHandles / GetObjectInfo）的超时。
-         * 这组命令共用 QUERY_OP_TIMEOUT_MS 的 45 秒太长：一条卡住就让整页图库干等，
-         * 用户在监视页点取景时还排在它后面。单条 10 秒、整轮 25 秒，超了就先返回已读到的部分。
-         */
-        private const val STORAGE_OP_TIMEOUT_MS = 10_000L
-        private const val STORAGE_ENUM_BUDGET_MS = 25_000L
+        private const val PROP_QUERY_TIMEOUT_MS = 8_000L
         /**
          * 这些操作超时只让本次失败，绝不当成掉线：
          * 相机正在写卡或遍历存储，慢是常态，掐掉会话反而把后续所有功能一起废掉。
@@ -144,8 +137,6 @@ class NikonPtpClient {
         @Volatile var eventsAvailable: Boolean = true
         /** 相机在 Init_Command_Ack 里给的会话号，重开事件通道要带上同一个。 */
         @Volatile var sessionId: Int = 0
-        /** 握手拿到机身型号后填入；未填时按通用档案处理。 */
-        @Volatile var protocol: NikonProtocolProfile = NikonProtocols.GENERIC
         val label = UUID.randomUUID().toString().take(8)
         fun record(channel: String): (String, ByteArray) -> Unit = { direction, bytes -> trace?.packet("$label/$channel", direction, bytes) }
         fun send(socket: Socket, channel: String, bytes: ByteArray) {
@@ -236,11 +227,6 @@ class NikonPtpClient {
     val isLiveViewActive = _isLiveViewActive.asStateFlow()
     /** 用户是否还想要取景；控制操作临时停帧后只在为 true 时自动恢复。 */
     @Volatile private var liveViewRequested = false
-    /**
-     * 取景正在等命令通道：图库枚举看到这个标记就尽快收尾，把单线程队列让给 0x9201。
-     * 否则一次 25 秒的存储枚举会把「打开监视」直接拖成黑屏。
-     */
-    @Volatile private var liveViewWaiting = false
     /** 连续超时次数：单次读超时可能只是相机忙，连续 3 次才判定会话真的坏了。 */
     private var ioTimeoutStreak = 0
     private val _liveViewBitmap = MutableStateFlow<Bitmap?>(null)
@@ -251,13 +237,6 @@ class NikonPtpClient {
     val connectionStage = _connectionStage.asStateFlow()
     private val _cameraLabel = MutableStateFlow("")
     val cameraLabel = _cameraLabel.asStateFlow()
-
-    /**
-     * 当前会话采用的协议档案。连上后按机身型号解析，未登记机型自动落到通用档案；
-     * 断开后回到通用，避免上一台机型的特例影响下一台。
-     */
-    private val _protocol = MutableStateFlow(NikonProtocols.GENERIC)
-    val protocol = _protocol.asStateFlow()
     // 相机只给「待配对」最小能力集时置 true：这不是连接失败，而是还没完成机身配对
     private val _pairingRequired = MutableStateFlow(false)
     val pairingRequired = _pairingRequired.asStateFlow()
@@ -652,13 +631,6 @@ class NikonPtpClient {
                 c.pollEvents = 0x90c7 in device.operations
                 trace?.note("${c.label} CAPABILITIES restricted=${c.restricted} operations=${device.operations.joinToString { "0x" + it.toString(16) }} properties=${device.properties.joinToString { "0x" + it.toString(16) }}")
                 _cameraLabel.value = "${device.model} · ${device.firmware}"
-                // 按机身自报型号选协议档案；没登记的型号落到通用档案，不猜。
-                val profile = NikonProtocols.of(device.model)
-                _protocol.value = profile
-                DoukLog.i("NikonPtp", "PROTOCOL_SELECT", "id" to profile.id, "model" to device.model,
-                    "transfer" to profile.transfer.name, "liveView" to profile.liveViewFrame.name,
-                    "note" to profile.note)
-                c.protocol = profile
                 sensorSizeForModel(device.model).let { (w, h) ->
                     sensorWidthPx = w
                     sensorHeightPx = h
@@ -892,7 +864,6 @@ class NikonPtpClient {
             _metrics.value = LiveMetrics()
             _connectionStage.value = "未连接"
             _cameraLabel.value = ""
-            _protocol.value = NikonProtocols.GENERIC
             storageCache = null
         }
     }
@@ -986,6 +957,12 @@ class NikonPtpClient {
                     // 图库和控制全不能用」。
                     if (timedOut && code in SOFT_TIMEOUT_OPS) {
                         c.trace?.note("${c.label} OP_TIMEOUT_QUERY opcode=0x${code.toString(16)}")
+                        // 【命令流错位防御】超时放弃事务后，机身迟到的响应字节会留在 socket 里，
+                        // 被下一条命令当自己的响应读走，之后所有命令读到错位数据快速失败
+                        // （12:19 会话：0x9010 超时 → 图库读不出 + 二次进监视黑屏）。
+                        // 排干残留：短窗口内把缓冲区里能读的都读掉；排不干净说明相机还在
+                        // 发这条事务的数据，命令流已不可信，强制重连。
+                        drainOrReconnect(c, code)
                         throw IOException("相机响应超时（会话保留，可重试）：${e.message}")
                     }
                     // 会话已建立时，超时只当「相机这一刻没回」，不当掉线：
@@ -1012,6 +989,45 @@ class NikonPtpClient {
         val result = operation(opCode.toInt() and 0xffff, params, onDataProgress = onDataProgress, timeoutMs = timeoutMs)
         if (result.response.code != 0x2001) throw CameraResponse(result.response.code)
         return result.data
+    }
+
+    /**
+     * 【命令流错位防御】事务超时放弃后，机身迟到的响应字节还留在命令 socket 里。
+     * 下一条命令会把这些字节当成自己的响应头读走，从此命令流错位——之后所有命令
+     * 快速失败（图库读不出、二次进监视黑屏），且不会自愈。
+     *
+     * 处理：给机身一个短窗口（800ms）把这条事务的尾巴吐完，能排干就继续用会话；
+     * 排不干净（相机还在持续发数据）说明流已不可信，走 transportFailed 强制重连。
+     */
+    private fun drainOrReconnect(c: Connection, code: Int) {
+        try {
+            c.command.soTimeout = 200
+            val buf = ByteArray(8192)
+            val deadline = System.currentTimeMillis() + 800
+            var drained = 0
+            while (System.currentTimeMillis() < deadline) {
+                val n = try {
+                    c.command.inputStream.read(buf)
+                } catch (_: java.net.SocketTimeoutException) {
+                    break  // 窗口内没有更多迟到数据：排干了
+                }
+                if (n < 0) break  // EOF
+                drained += n
+                if (drained > 512 * 1024) break  // 数据量异常大，按排不干净处理
+            }
+            if (drained > 512 * 1024) {
+                DoukLog.w("NikonPtp", "DRAIN_OVERFLOW", "opcode" to "0x%04X".format(code),
+                    "bytes" to drained, "action" to "reconnect")
+                transportFailed(c, "命令流错位（超时事务残留 $drained 字节），需要重连")
+            } else {
+                DoukLog.i("NikonPtp", "DRAIN_OK", "opcode" to "0x%04X".format(code), "bytes" to drained)
+            }
+        } catch (e: Exception) {
+            // 排干过程本身出错：流状态未知，按掉线处理
+            DoukLog.w("NikonPtp", "DRAIN_FAIL", "opcode" to "0x%04X".format(code),
+                "error" to (e.message ?: e::class.java.simpleName))
+            transportFailed(c, "命令流状态未知（${e.message}），需要重连")
+        }
     }
 
     /** 解析 PTP 的 UINT32 数组（第一项是元素个数） */
@@ -1342,15 +1358,9 @@ class NikonPtpClient {
             return
         }
         if (!_isConnected.value) return
-        // 取景要抢同一根命令通道：先让图库枚举在下一个检查点收尾，别让 0x9201 排在
-        // 十几条 0x1008 后面。标记在 runLiveView 的 finally 里清掉。
-        liveViewWaiting = true
         scope.launch {
             liveControl.withLock {
-                if (connection !== c || liveViewJob?.isActive == true) {
-                    liveViewWaiting = false
-                    return@withLock
-                }
+                if (connection !== c || liveViewJob?.isActive == true) return@withLock
                 _isLiveViewActive.value = true
                 liveViewJob = scope.launch { runLiveView(c) }
             }
@@ -1423,12 +1433,8 @@ class NikonPtpClient {
             var retries = 0
             var reactivations = 0
             var badImages = 0
-            // 取图命令按机型档案选：Z 系优先 0x9428（GetLiveViewImageEx），
-            // 档案标为 LEGACY_ONLY 的机身（单反、Nikon 1 等）直接用 0x9203。
-            var frameCommand = when (c.protocol.liveViewFrame) {
-                LiveViewFrameOp.LEGACY_ONLY -> 0x9203
-                LiveViewFrameOp.EX_THEN_LEGACY -> 0x9428
-            }
+            // Z 系优先 0x9428（GetLiveViewImageEx），老机型或返回非 OK 时回落 0x9203
+            var frameCommand = 0x9428
             while (isActive && connection === c && _isLiveViewActive.value) {
                 val start = System.nanoTime()
                 val result = operation(frameCommand, expected = c)
@@ -1450,7 +1456,18 @@ class NikonPtpClient {
                             if (raw[i] == 0xff.toByte() && raw[i+1] == 0xd9.toByte()) { end=i+2; break }
                         }
                         if (begin < 0 || end <= begin) {
-                            if (++badImages >= 10) throw IOException("相机连续返回无效取景图像")
+                            if (++badImages >= 10) {
+                                // 【N-Link 对齐】0x9428 回 0x2001 但载荷无效（无 JPEG SOI/EOI）时，
+                                // 先切 0x9203 再试而不是直接判死——部分机身 0x9428 会返回空/垃圾载荷。
+                                if (frameCommand == 0x9428) {
+                                    DoukLog.w("LiveView", "INVALID_PAYLOAD_FALLBACK",
+                                        "from" to "0x9428", "to" to "0x9203", "badImages" to badImages)
+                                    frameCommand = 0x9203
+                                    badImages = 0
+                                    continue
+                                }
+                                throw IOException("相机连续返回无效取景图像")
+                            }
                             delay(10); continue
                         }
                         badImages=0
@@ -1473,10 +1490,7 @@ class NikonPtpClient {
                     }
                     0xa00b -> {
                         if (++reactivations > 3) throw IOException("相机无法保持取景状态")
-                        // 只有支持 0x9428 的档案才升级命令；LEGACY_ONLY 的机身升上去只会再被拒一次
-                        if (frameCommand == 0x9203 &&
-                            c.protocol.liveViewFrame != LiveViewFrameOp.LEGACY_ONLY
-                        ) {
+                        if (frameCommand == 0x9203) {
                             frameCommand = 0x9428
                             continue
                         }
@@ -1507,7 +1521,6 @@ class NikonPtpClient {
             }
         } finally {
             frames.close(); decoder.cancel(); reporter.cancel()
-            liveViewWaiting = false
             if (connection === c) {
                 _isLiveViewActive.value = false
                 runCatching { endLiveViewSession(c, level) }
@@ -1532,7 +1545,19 @@ class NikonPtpClient {
             if (code != 0x2001 && code != 0x2019) throw CameraResponse(code)
             return 3
         }
-        if (startAndProbe(c, 0)) return 0
+        // 【N-Link 对齐】无线监看依赖 Remote 曝光模式：先把 0x500E 切到 0x8012，
+        // 否则 Z 系新固件下 0x9201 会「假成功」（回 0x2001 但机身不出帧）。
+        // 备份原值，endLiveViewSession 恢复；失败不致命（相机可能已在遥控模式）。
+        savedExposureProgram = runCatching {
+            getDevicePropValue(PROP_EXPOSURE_PROGRAM)?.takeIf { it.isNotEmpty() }?.copyOf()
+        }.getOrNull()
+        val remoteOk = runCatching {
+            setDevicePropValue(PROP_EXPOSURE_PROGRAM, byteArrayOf(0x12, 0x80.toByte()))
+        }.getOrDefault(false)
+        DoukLog.i("LiveView", "REMOTE_MODE", "prop" to "0x500E", "value" to "0x8012",
+            "code" to if (remoteOk) "0x2001" else "rejected", "saved" to (savedExposureProgram != null))
+        if (remoteOk) delay(300)  // 等待相机完成模式切换（N-Link 实测 ~250ms）
+        if (startAndProbeRetry(c, 0)) return 0
         // 逐级升级的第二档：把取景选择器 0xD1A6 写成 0。
         // NikonLink 在 Z 系（含 Z50II 固件实测）的取景链路里，0xD1A6=0 是把取景画面交给主机的一环；
         // 之前整条删掉后，Z 6 Ⅱ 上只剩「0x9201 + 抓帧」一条路，抓不到帧就无解。
@@ -1541,43 +1566,77 @@ class NikonPtpClient {
             operation(0x1016, intArrayOf(0xd1a6), byteArrayOf(0), expected = c, timeoutMs = 3_000L).response.code
         }.getOrNull()
         DoukLog.i("LiveView", "SELECTOR", "prop" to "0xD1A6", "value" to 0, "code" to "0x%04X".format(selector ?: -1))
-        if (startAndProbe(c, 1)) return 1
-        throw IOException("相机未放行取景（机身仍占用屏幕），请点「接管相机」")
+        if (startAndProbeRetry(c, 1)) return 1
+        // 日志实证：Z 6_Ⅱ 在 Auto/Scene 档（0x500E=32784，writable=false）下机身不放行取景。
+        // 提示里把「切曝光模式」放在最前面，比「接管相机」更可能直接解决问题。
+        throw IOException("相机未放行取景：请先把相机曝光模式拨到 P/S/A/M 档（当前自动档下机身锁定取景输出），再点重试；仍不行再点「接管相机」")
+    }
+
+    /** 取景期间备份的 0x500E 原值；null = 没备份过（读取失败或没写过 Remote 模式）。 */
+    @Volatile private var savedExposureProgram: ByteArray? = null
+
+    /** 恢复 0x500E 原值（没备份过就不动）。 */
+    private suspend fun restoreExposureProgram(c: Connection) {
+        val saved = savedExposureProgram ?: return
+        savedExposureProgram = null
+        runCatching { setDevicePropValue(PROP_EXPOSURE_PROGRAM, saved) }
+            .onFailure { DoukLog.w("LiveView", "EXPOSURE_RESTORE_FAIL", "error" to (it.message ?: "?")) }
+    }
+
+    /**
+     * 【N-Link 对齐】0x9201 假成功闭环：每轮都重发 0x9201（相机假成功/状态回退后，
+     * 重发才有效），成功后等 300ms 再拉一帧验真；DeviceBusy 用 0x90C8 等待。
+     * 最多 6 轮（N-Link MAX_START_ATTEMPTS）。
+     */
+    private suspend fun startAndProbeRetry(c: Connection, plan: Int): Boolean {
+        repeat(6) { attempt ->
+            val code = startLiveViewOp(c)
+            DoukLog.i("LiveView", "PREP", "plan" to plan, "attempt" to attempt + 1, "code" to "0x%04X".format(code))
+            when {
+                code == 0x2001 || code == 0x2019 -> {
+                    delay(300)  // StartLiveView 成功后等相机完成切换（N-Link 实测 ~250ms）再验帧
+                    if (probeFrame(c)) return true
+                    // 假成功：下一轮重发 0x9201
+                    DoukLog.w("LiveView", "PROBE_MISS_RETRY", "plan" to plan, "attempt" to attempt + 1)
+                }
+                code < 0 -> return false  // 命令本身失败（超时/异常），交给上一级
+                code != 0x2019 && code != 0xA00B -> {
+                    // 明确拒绝（非忙碌类）：重试无意义
+                    DoukLog.w("LiveView", "START_REJECTED", "plan" to plan, "code" to "0x%04X".format(code))
+                    return false
+                }
+                else -> {
+                    // DeviceBusy：等相机就绪再进下一轮
+                    runCatching { ready(c) }
+                }
+            }
+        }
+        return false
+    }
+
+    /** 拉一帧验证取景真的出了图（0x9428 优先，0x9203 兜底；载荷 >512 字节才算数）。 */
+    private suspend fun probeFrame(c: Connection): Boolean {
+        var probe = runCatching { operation(0x9428, expected = c, timeoutMs = 4_000L) }.getOrNull()
+        if (probe == null || probe.response.code != 0x2001 || probe.data.size <= 512) {
+            val alt = runCatching { operation(0x9203, expected = c, timeoutMs = 4_000L) }.getOrNull()
+            if (alt != null && alt.response.code == 0x2001 && alt.data.size > 512) probe = alt
+        }
+        val ok = probe != null && probe.response.code == 0x2001 && probe.data.size > 512
+        DoukLog.i("LiveView", "PROBE", "code" to "0x%04X".format(probe?.response?.code ?: -1),
+            "bytes" to (probe?.data?.size ?: 0))
+        return ok
     }
 
     /** 发 0x9201 并返回响应码（0x2001 = OK，0x2019 = DeviceBusy 也算接受）。 */
     private suspend fun startLiveViewOp(c: Connection): Int =
         runCatching { operation(0x9201, expected = c).response.code }.getOrDefault(-1)
 
-    /** 起一次取景事务并抓一帧验证；失败就把事务停掉，留给下一级方案重试。 */
-    private suspend fun startAndProbe(c: Connection, plan: Int): Boolean {
-        val attempt = runCatching { operation(0x9201, expected = c) }
-        val code = attempt.getOrNull()?.response?.code ?: -1
-        // 失败时把异常原文一并落日志：只写 0xFFFFFFFF 无法区分「机身拒绝」和「单线程队列超时」。
-        DoukLog.i("LiveView", "PREP", "plan" to plan, "code" to "0x%04X".format(code),
-            "err" to (attempt.exceptionOrNull()?.message ?: "-"))
-        if (code != 0x2001 && code != 0x2019) return false
-        runCatching { ready(c) }
-        var probe = runCatching { operation(0x9428, expected = c) }.getOrNull()
-        if (probe == null || probe.response.code != 0x2001 || probe.data.size <= 512) {
-            // 老机型没有 0x9428（GetLiveViewImageEx），回落到 0x9203 再验证一次
-            val alt = runCatching { operation(0x9203, expected = c) }.getOrNull()
-            if (alt != null && alt.response.code == 0x2001 && alt.data.size > 512) probe = alt
-        }
-        val result = probe
-        val ok = result != null && result.response.code == 0x2001 && result.data.size > 512
-        DoukLog.i(
-            "LiveView", "PROBE", "plan" to plan,
-            "code" to "0x%04X".format(result?.response?.code ?: -1),
-            "bytes" to (result?.data?.size ?: 0)
-        )
-        if (!ok) runCatching { operation(0x9202, expected = c) }
-        return ok
-    }
-
     /** 收尾：只停取景；接管过机身才把控制权/应用模式还回去。 */
     private suspend fun endLiveViewSession(c: Connection, level: Int) {
         runCatching { operation(0x9202, expected = c) }
+        // 【N-Link 对齐】恢复启动前备份的 0x500E 曝光模式，避免相机卡在 Remote 模式
+        // 导致后续下载/机身操作被拒。
+        restoreExposureProgram(c)
         if (level >= 3 || takeoverHostControl) {
             leaveHostControl(c)
             return
@@ -1715,45 +1774,79 @@ class NikonPtpClient {
     /** 相机存储卡容量（PTP GetStorageIDs + GetStorageInfo 真实返回）。 */
     data class StorageCapacity(val freeBytes: Long, val totalBytes: Long, val freeImages: Int)
 
+    /**
+     * 【N-Link 对齐】存储容量读取协议修复：
+     * 1. 遍历**所有**存储 ID（Z 6_II 双卡槽日志实证返回 65536,131073 两个），
+     *    旧逻辑只读第一个 —— 第一槽无卡时整个容量变 null，设备页永远「存储 未上报」。
+     * 2. 跳过无效卡：maxCapacity <= 0 或 == 0xFFFFFFFF（N-Link CameraParameterManager 同口径）。
+     * 3. 0x1005 对无卡槽返回 0x2013（存储不可用），按 N-Link §8.4 结论：这不是「忙」，
+     *    不重试，跳过该槽继续读下一张。
+     * 4. 解析口径与 N-Link parseStorageInfo 一致：
+     *    u16 storageType / u16 filesystemType / u16 accessCapability / u64 max / u64 free / u32 freeImages。
+     */
     suspend fun readStorageCapacity(): StorageCapacity? = withContext(Dispatchers.IO) {
         val c = connection ?: return@withContext null
-        val parsed: StorageCapacity? = runCatching {
-            val ids = operation(0x1004, expected = c).data
-            if (ids.size < 8) return@runCatching null
-            val idBuffer = ByteBuffer.wrap(ids).order(ByteOrder.LITTLE_ENDIAN)
-            val count = idBuffer.int
-            if (count <= 0) return@runCatching null
-            val firstId = idBuffer.int
-            val info = operation(0x1005, intArrayOf(firstId), expected = c).data
-            if (info.size < 22) return@runCatching null
-            val ib = ByteBuffer.wrap(info).order(ByteOrder.LITTLE_ENDIAN)
-            val total = ib.getLong(6)
-            // PTP 1.1 在 e 偏移 14 放 FreeSpaceInBytes(UINT64)，PTP 1.0 该位置是 FreeSpaceInImages(UINT32)
-            val free = ib.getLong(14)
-            val freeImages = if (info.size >= 26) ib.getInt(22) else free.toInt()
-            when {
-                free > 0 -> StorageCapacity(free, if (total > 0) total else free, freeImages)
-                freeImages > 0 -> StorageCapacity(0L, total, freeImages)
-                else -> null
+        runCatching {
+            val ids = parseU32Array(operation(0x1004, expected = c).data)
+            if (ids.isEmpty()) return@runCatching null
+            var totalBytes = 0L
+            var freeBytes = 0L
+            var freeImages = 0
+            var cardCount = 0
+            ids.forEach { storageId ->
+                val info = try {
+                    operation(0x1005, intArrayOf(storageId), expected = c).data
+                } catch (e: CameraResponse) {
+                    // 0x2013 StoreNotAvailable：该槽没插卡，跳过（N-Link：重试等不来结果）
+                    if (e.code == 0x2013) return@forEach else throw e
+                }
+                if (info.size < 26) return@forEach
+                val ib = ByteBuffer.wrap(info).order(ByteOrder.LITTLE_ENDIAN)
+                ib.short; ib.short; ib.short // storageType / filesystemType / accessCapability
+                val max = ib.long
+                val free = ib.long
+                val images = ib.int
+                // 无效卡（未插 / 未挂载）：max 为 0 或全 F，N-Link 同样跳过
+                if (max <= 0L || max == 0xFFFFFFFFL) return@forEach
+                totalBytes += max
+                freeBytes += free.coerceIn(0L, max)
+                freeImages += images.coerceAtLeast(0)
+                cardCount++
             }
+            if (cardCount == 0) return@runCatching null
+            StorageCapacity(freeBytes, totalBytes, freeImages)
         }.getOrNull()
-        parsed
     }
+
+    /**
+     * 【N-Link 对齐】缩略图专用道：命令通道全局串行且 Mutex 先到先服务，
+     * 相册网格能同时排 3 张缩略图（Semaphore(3)），一张卡住就占住命令队列 45 秒，
+     * 期间 LiveView 帧（0x9203 只给 4 秒）全部超时——这就是「图库和监视一起坏」的联动机制。
+     * 收敛成「同时在途一张」+ 5 秒兜底超时后，帧循环最多被一张挡住。
+     */
+    private val thumbLane = Mutex()
+
+    /** 缩略图单请求兜底超时：0x90C4 高清缩略图可达数百 KB，正常远快于该上限。 */
+    private val THUMB_OP_TIMEOUT_MS = 5_000L
 
     /** 读取机身照片的大缩略图（尼康厂商操作 0x90C4，约 1600×1200，比 0x100A 清晰）。 */
     suspend fun readBigThumbnail(handle: Int): ByteArray? = withContext(Dispatchers.IO) {
-        runCatching {
-            val r = operation(0x90C4, intArrayOf(handle))
-            if (r.response.code == 0x2001 && r.data.isNotEmpty()) r.data else null
-        }.getOrNull()
+        thumbLane.withLock {
+            runCatching {
+                val r = operation(0x90C4, intArrayOf(handle), timeoutMs = THUMB_OP_TIMEOUT_MS)
+                if (r.response.code == 0x2001 && r.data.isNotEmpty()) r.data else null
+            }.getOrNull()
+        }
     }
 
     /** 读取机身照片缩略图（GetThumb 0x100A，Wi‑Fi PTP/IP 通道）。 */
     suspend fun readThumbnail(handle: Int): ByteArray? = withContext(Dispatchers.IO) {
-        runCatching {
-            val r = operation(0x100A, intArrayOf(handle))
-            if (r.response.code == 0x2001) r.data else null
-        }.getOrNull()
+        thumbLane.withLock {
+            runCatching {
+                val r = operation(0x100A, intArrayOf(handle), timeoutMs = THUMB_OP_TIMEOUT_MS)
+                if (r.response.code == 0x2001) r.data else null
+            }.getOrNull()
+        }
     }
 
     fun triggerCapture() = control(0x9207, intArrayOf(-1, 0))    fun triggerAf() = control(0x90c1)
@@ -2314,7 +2407,19 @@ class NikonPtpClient {
     @Volatile private var storageCache: List<com.lutcamera.lutcamerapro.model.CameraStorageFile>? = null
     @Volatile private var storageCacheVersion: Long = -1L
     @Volatile private var storageCacheAt: Long = 0L
-    fun invalidateStorageCache() { storageCache = null }
+    /**
+     * 【图库卡顿修复】句柄全表（0x1007 一次拿全，<100ms）+ 已读过 ObjectInfo 的句柄集合。
+     * 翻页时：句柄表直接复用（不重发 0x1004/0x1007），只对窗口内「没读过 0x1008」的
+     * 句柄补读 —— 旧逻辑每次翻页都从 start=0 全量重读，120 张 ≈ 8 秒串行事务，
+     * 命令通道被独占，缩略图/控制全部排队，这就是「图库刚开始卡顿」的来源。
+     */
+    @Volatile private var storageHandleIndex: List<Int>? = null
+    @Volatile private var storageInfoRead: Set<Int> = emptySet()
+    fun invalidateStorageCache() {
+        storageCache = null
+        storageHandleIndex = null
+        storageInfoRead = emptySet()
+    }
 
     // ===== 优化校准（Picture Control）=====
     // 相机把自定义优化校准放在 9 个槽位里（C-1 ~ C-9）。Z 6 Ⅱ 公布的命令里就有：
@@ -2495,6 +2600,12 @@ class NikonPtpClient {
                     if (cache.any { it.handle == handle }) cache
                     else listOf(file) + cache.filter { it.handle != handle }
                 }
+                // 【卡顿修复】新拍照片同步进句柄索引 + 已读集合：
+                // 翻页复用句柄表时它才会出现在窗口里，且不会被再发一次 0x1008。
+                if (storageHandleIndex != null && handle !in storageHandleIndex!!) {
+                    storageHandleIndex = listOf(handle) + storageHandleIndex!!
+                }
+                storageInfoRead = storageInfoRead + handle
             }
         }
     suspend fun fetchCameraPhotos(startIdx: Int = 0, count: Int = 50, prepareTransfer: Boolean = false,
@@ -2505,25 +2616,33 @@ class NikonPtpClient {
         val socket = storageConnection.command
         if (socket.isClosed || !_isConnected.value) return@withContext resultList
 
+        // 【卡顿修复】句柄全表 + 已读 ObjectInfo 都在缓存里时，翻页不再从 0 重扫：
+        // 0x1004/0x1007 枚举句柄很便宜（<100ms），贵的是逐张 0x1008（每张 ~70ms 串行）。
+        // 旧逻辑每次翻页都 start=0 全量重读，120 张要 8 秒+，命令通道被独占，
+        // 缩略图/控制全部排队 —— 这就是「图库刚开始卡顿」的直接来源。
         val cached = storageCache
-        if (!force && cached != null &&
+        val cachedHandles = storageHandleIndex
+        if (!force && cached != null && cachedHandles != null &&
             storageCacheVersion == sessionVersion && storageCacheAt > 0L &&
             SystemClock.elapsedRealtime() - storageCacheAt < 15 * 60_000L) {
-            storageStatus = "已复用本次会话的机身列表（${cached.size} 张）"
-            storageHasMore = false
-            DoukLog.i("Storage", "CACHE_HIT", "photos" to cached.size,
-                "ageMs" to SystemClock.elapsedRealtime() - storageCacheAt)
-            return@withContext cached.subList(minOf(startIdx, cached.size), minOf(startIdx + count, cached.size))
+            // 窗口内的句柄全部读过 ObjectInfo：直接切窗口返回，一条 PTP 命令都不发。
+            val validStart = minOf(startIdx, cachedHandles.size)
+            val endIdx = minOf(validStart + count, cachedHandles.size)
+            val windowRead = cachedHandles.subList(validStart, endIdx).all { it in storageInfoRead }
+            if (windowRead) {
+                storageStatus = "已复用本次会话的机身列表（${cached.size} 张）"
+                storageHasMore = endIdx < cachedHandles.size
+                DoukLog.i("Storage", "CACHE_HIT", "photos" to cached.size,
+                    "window" to "[$validStart - $endIdx]",
+                    "ageMs" to SystemClock.elapsedRealtime() - storageCacheAt)
+                return@withContext cached.filter { file ->
+                    // 缓存按句柄倒序存，直接按窗口句柄取
+                    file.handle in cachedHandles.subList(validStart, endIdx).toSet()
+                }
+            }
         }
 
         val wasLiveView = _isLiveViewActive.value
-        val enumStartedAt = SystemClock.elapsedRealtime()
-        var enumYielded = false
-        // 图库枚举的整体预算：超过就不再把用户卡在「正在读取」，先返回已读到的部分。
-        fun remainingBudgetMs(): Long = STORAGE_ENUM_BUDGET_MS -
-            (SystemClock.elapsedRealtime() - enumStartedAt)
-        fun storageTimeoutMs(): Long = minOf(STORAGE_OP_TIMEOUT_MS, remainingBudgetMs())
-        fun yieldToLiveView(): Boolean = liveViewWaiting || remainingBudgetMs() <= 0L
         DoukLog.i("Storage", "ENUM_BEGIN", "liveView" to wasLiveView, "prepareTransfer" to prepareTransfer,
             "start" to startIdx, "count" to count)
         try {
@@ -2532,18 +2651,42 @@ class NikonPtpClient {
             if (wasLiveView) {
                 stopForStorage(storageConnection)
             }
-            if (prepareTransfer && _protocol.value.transfer == TransferPolicy.SKIP_NO_PARAM) {
-                activeListener?.onLog("${_protocol.value.label} 上无参数 AdvancedTransfer 会被拒，跳过这一条直接读列表")
-            } else if (prepareTransfer) {
-                storageStatus = "正在启动尼康传输流程"
-                val transfer = operation(0x9010, expected = storageConnection)
-                DoukLog.i("Storage", "ADVANCED_TRANSFER", "code" to "0x%04X".format(transfer.response.code))
-                if (transfer.response.code == 0x2001) activeListener?.onLog("尼康 AdvancedTransfer 已返回成功，重新尝试读取文件信息")
-                else if (transfer.response.code == 0x2006) activeListener?.onLog("本机身拒绝无参数 AdvancedTransfer（0x2006），继续检查文件列表")
-                else if (transfer.response.code == 0x201f || transfer.response.code == 0x2005) activeListener?.onLog("AdvancedTransfer 不支持/被取消，继续读文件列表")
-                else throw CameraResponse(transfer.response.code)
+            if (prepareTransfer) {
+                // 【日志实证修复】彻底停发 0x9010 AdvancedTransfer：
+                // Z 6_Ⅱ (V1.70) 对这条长时间不响应；客户端超时放弃后，机身迟到的响应
+                // 字节留在 socket 里，被下一条命令当自己的响应读走 —— PTP/IP 命令流
+                // 从此错位，之后所有命令快速失败（图库读不出、二次进监视黑屏，12:19 会话
+                // 完整复现）。枚举本身只靠 0x1004/0x1007 就能完成（两次预读日志实证），
+                // N-Link 的相册也不发这条。任何机身都不再发。
+                DoukLog.i("Storage", "ADVANCED_TRANSFER_SKIPPED", "reason" to "desync risk")
             }
 
+            // 【卡顿修复】同一会话内句柄全表直接复用：0x1004/0x1007 只在第一次进图库时
+            // 发一次（实测 <100ms），翻页/二次进图库不再重扫全表，只补读窗口内还没
+            // 读过 ObjectInfo 的句柄。force（用户主动刷新 / 锁定导入全表扫）时仍重新枚举。
+            var denied = 0
+            var hasMore = false
+
+            suspend fun infoOf(handle: Int): ByteArray? = try {
+                sendOperation(0x1008.toShort(), intArrayOf(handle))
+            } catch (e: CameraResponse) {
+                if (e.code == 0x200f) denied++
+                DoukLog.w("Storage", "OBJECT_INFO_FAIL", "handle" to handle,
+                    "code" to "0x%04X".format(e.code))
+                null
+            }
+
+            val reuseHandles = if (force) null else storageHandleIndex?.takeIf {
+                storageCacheVersion == sessionVersion && it.isNotEmpty()
+            }
+            val folderOf = HashMap<Int, String>()
+            val dirs = ArrayList<Pair<Int, String>>()
+            val ordered: List<Int>
+            if (reuseHandles != null) {
+                ordered = reuseHandles
+                DoukLog.i("Storage", "HANDLE_INDEX_REUSE", "handles" to ordered.size,
+                    "infoRead" to storageInfoRead.size)
+            } else {
             // 1/2. 枚举机身对象句柄：先取存储 ID，再按存储发 GetObjectHandles。
             //      直接拿 0xFFFFFFFF 当 storageID，尼康这边会判非法句柄，回 0xA002（私有码）或 0x201F（事务取消）。
             val storageIds = try {
@@ -2552,15 +2695,8 @@ class NikonPtpClient {
                 // 事务被取消（0x201F）常常是上一条命令的数据没读干净，重发一次即可清掉
                 var ids: List<Int> = emptyList()
                 for (attempt in 0 until 3) {
-                    // 取景在等通道 / 预算用完：立刻收手，别让 0x1004 的重试把监视页拖黑
-                    if (yieldToLiveView()) {
-                        DoukLog.w("Storage", "ENUM_YIELD", "stage" to "storage_ids",
-                            "liveViewWaiting" to liveViewWaiting, "remainMs" to remainingBudgetMs())
-                        enumYielded = true
-                        break
-                    }
                     try {
-                        val raw = sendOperation(0x1004.toShort(), intArrayOf(), timeoutMs = storageTimeoutMs())
+                        val raw = sendOperation(0x1004.toShort(), intArrayOf())
                         // parseU32Array 已经按「首项是元素个数」把个数剥掉了，这里不能再 drop(1)：
                         // 只有一个卡槽机身的返回就是「1 + 1 个 ID」，再 drop 会把唯一 ID 丢掉，
                         // 后续只能拿 -1 当 storageID，0x1007 必然回空句柄列表。
@@ -2585,19 +2721,14 @@ class NikonPtpClient {
             // 尼康无线会话里的 0x1007 一般只回「存储上的一个关联句柄」，
             // 真正的照片在它下面的文件夹（DCIM/100NCZ…）里，必须按关联句柄逐层展开。
             val storageList = storageIds.ifEmpty { listOf(-1) }
-            var denied = 0
-            var hasMore = false
 
-            suspend fun listHandles(sid: Int, association: Int): List<Int> {
-                if (yieldToLiveView()) return emptyList()
-                return try {
-                    val packet = sendOperation(0x1007.toShort(), intArrayOf(sid, 0, association),
-                        timeoutMs = storageTimeoutMs())
-                    val handles = parseU32Array(packet)
-                    DoukLog.i("Storage", "OBJECT_HANDLES", "sid" to sid, "allHandle" to association,
-                        "count" to handles.size, "bytes" to (packet?.size ?: 0))
-                    handles
-                } catch (e: Exception) {
+            suspend fun listHandles(sid: Int, association: Int): List<Int> = try {
+                val packet = sendOperation(0x1007.toShort(), intArrayOf(sid, 0, association))
+                val handles = parseU32Array(packet)
+                DoukLog.i("Storage", "OBJECT_HANDLES", "sid" to sid, "allHandle" to association,
+                    "count" to handles.size, "bytes" to (packet?.size ?: 0))
+                handles
+            } catch (e: Exception) {
                 val code = (e as? CameraResponse)?.code
                 DoukLog.w("Storage", "OBJECT_HANDLES_FAIL", "sid" to sid, "allHandle" to association,
                     "code" to (code?.let { "0x%04X".format(it) } ?: e.message ?: "?"))
@@ -2607,19 +2738,15 @@ class NikonPtpClient {
                 }
                 emptyList()
             }
-            }
 
             // —— 与 N-link（com.camerakit.ap.ApPtpClient 的 handlesForStorage(-1)）同一策略：
             // 先直接请求「全部存储 / 全部格式」的句柄。机身认这一条就能一次拿完，
             // 不必再逐目录 0x1007/0x1008 下钻。Z 6 Ⅱ 上那几十条目录探测正是连接后
             // 命令队列被塞满、图库与取景跟着一起超时的主要来源。
             val fastHandles: List<Int> = try {
-                if (yieldToLiveView()) emptyList() else {
-                    val packet = sendOperation(0x1007.toShort(), intArrayOf(-1, 0, 0),
-                        timeoutMs = storageTimeoutMs())
-                    parseU32Array(packet).also {
-                        DoukLog.i("Storage", "FAST_HANDLES", "count" to it.size, "bytes" to (packet?.size ?: 0))
-                    }
+                val packet = sendOperation(0x1007.toShort(), intArrayOf(-1, 0, 0))
+                parseU32Array(packet).also {
+                    DoukLog.i("Storage", "FAST_HANDLES", "count" to it.size, "bytes" to (packet?.size ?: 0))
                 }
             } catch (e: Exception) {
                 val code = (e as? CameraResponse)?.code
@@ -2632,20 +2759,9 @@ class NikonPtpClient {
                 emptyList()
             }
 
-            val dirs = ArrayList<Pair<Int, String>>()
             val rootFiles = ArrayList<Int>()
             val visited = HashSet<Int>()
             val candidates = ArrayList<Pair<Int, String>>()
-
-            suspend fun infoOf(handle: Int): ByteArray? = try {
-                if (yieldToLiveView()) null
-                else sendOperation(0x1008.toShort(), intArrayOf(handle), timeoutMs = storageTimeoutMs())
-            } catch (e: CameraResponse) {
-                if (e.code == 0x200f) denied++
-                DoukLog.w("Storage", "OBJECT_INFO_FAIL", "handle" to handle,
-                    "code" to "0x%04X".format(e.code))
-                null
-            }
 
             suspend fun walk(handles: List<Int>, fallbackName: String?, depth: Int) {
                 if (handles.isEmpty() || depth > 3) return
@@ -2661,7 +2777,6 @@ class NikonPtpClient {
                     return
                 }
                 for (h in handles) {
-                    if (yieldToLiveView()) return
                     if (!visited.add(h)) continue
                     val packet = if (h == first) firstPacket else infoOf(h)
                     if (packet == null || packet.size < 53) continue
@@ -2709,23 +2824,37 @@ class NikonPtpClient {
                 }
                 rootFiles.forEach { candidates.add(it to "机身存储") }
             }
-
-            val folderOf = HashMap<Int, String>()
             candidates.forEach { (h, name) -> if (folderOf[h] == null) folderOf[h] = name }
             // 机身的 ObjectHandle 是递增分配的，倒序就是最新在前；跨文件夹统一按句柄排序
-            val ordered = candidates.map { it.first }.distinct().sortedDescending()
+            ordered = candidates.map { it.first }.distinct().sortedDescending()
+            // 句柄全表存进会话缓存：翻页/二次进图库直接复用，不再重发 0x1004/0x1007
+            storageHandleIndex = ordered
+            } // else（重新枚举）结束
+
             val total = ordered.size
             val validStart = minOf(startIdx, total)
             val endIdx = minOf(validStart + count, total)
             hasMore = endIdx < total
 
+            // 【卡顿修复】窗口内已读过 ObjectInfo 的句柄直接从缓存取，只对新增句柄发 0x1008。
+            // 翻页时窗口 [0,120) 已读过，新窗口 [0,180) 只需补读 [120,180) 的 60 张，
+            // 而不是旧逻辑那样 180 张全部重读。
+            val infoCache = HashMap<Int, com.lutcamera.lutcamerapro.model.CameraStorageFile>()
+            if (reuseHandles != null) {
+                storageCache?.forEach { f -> if (f.handle !in infoCache) infoCache[f.handle] = f }
+            }
+            val readSoFar = HashSet(storageInfoRead)
             var infoCount = 0
             ordered.subList(validStart, endIdx).forEach { handle ->
-                if (yieldToLiveView()) { enumYielded = true; return@forEach }
+                if (reuseHandles != null && handle in infoCache) {
+                    resultList.add(infoCache.getValue(handle))
+                    return@forEach
+                }
                 // 每 8 张歇 60ms：机身热点侧一次只处理一条事务，全速连发反而让整页更慢，
                 // 还会把后续控制命令挤到超时。
                 if (++infoCount % 8 == 0) delay(60)
                 val infoPacket = infoOf(handle) ?: return@forEach
+                readSoFar.add(handle)
                 if (infoPacket.size < 53) return@forEach
                 val infoBuf = ByteBuffer.wrap(infoPacket).order(ByteOrder.LITTLE_ENDIAN)
                 val compressedSize = infoBuf.getInt(8)
@@ -2759,6 +2888,21 @@ class NikonPtpClient {
                 )
             }
             storageHasMore = hasMore
+            // 【卡顿修复】把「已读 ObjectInfo 的条目」合并进会话缓存并刷新时间戳：
+            // 旧代码这里从不写缓存，CACHE_HIT 永远不命中，每次翻页都全量重扫。
+            // 新拍照片（拍照事件回调 readStorageFileByHandle 前插）也一并保留。
+            if (resultList.isNotEmpty() || storageCache != null) {
+                val merged = LinkedHashMap<Int, com.lutcamera.lutcamerapro.model.CameraStorageFile>()
+                storageCache?.forEach { f -> if (f.handle !in merged) merged[f.handle] = f }
+                resultList.forEach { f -> merged[f.handle] = f }
+                // 按句柄倒序（最新在前），与 ordered 的顺序口径一致
+                storageCache = merged.values.sortedByDescending { it.handle }
+                storageInfoRead = readSoFar
+                storageCacheVersion = sessionVersion
+                storageCacheAt = SystemClock.elapsedRealtime()
+                DoukLog.i("Storage", "CACHE_WRITE", "entries" to storageCache!!.size,
+                    "infoRead" to readSoFar.size)
+            }
 
             DoukLog.i("Storage", "ENUM_DONE", "folders" to dirs.size,
                 "candidates" to total, "photos" to resultList.size,
@@ -2778,14 +2922,7 @@ class NikonPtpClient {
             storageBusy = false
             if (wasLiveView && _isConnected.value && connection === storageConnection) startLiveView()
         }
-        if (enumYielded) {
-            // 不是失败：取景/超预算时主动让路，下次进图库或退出监视后会接着读。
-            storageStatus = if (resultList.isNotEmpty()) {
-                "取景优先：已读到 ${resultList.size} 个文件，退出监视后可继续加载"
-            } else {
-                "取景优先：图库读取已暂停，退出监视后再试"
-            }
-        } else if (resultList.isNotEmpty()) {
+        if (resultList.isNotEmpty()) {
             storageStatus = "已读取 ${resultList.size} 个文件" + if (storageHasMore) "，下拉继续加载更早的照片" else ""
         } else if (storageStatus == "正在读取相机文件列表" || storageStatus == "正在启动尼康传输流程") {
             storageStatus = "相机未返回可显示的文件"

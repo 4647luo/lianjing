@@ -191,7 +191,10 @@ fun DeviceScreen(
                         if (!refreshing && pull >= pullThreshold) {
                             refreshing = true
                             pull = pullThreshold
-                            if (state.isConnected) state.disconnect() else state.searchDevices(context)
+                            // 【断连修复】已连接时下拉刷新只重读机身状态，绝不断开：
+                            // 旧逻辑这里直接 disconnect()，用户想刷新却被断连；尼康 15740
+                            // 是单客户端槽，断开后重连还得等机身释放槽位。
+                            if (state.isConnected) state.refreshConnectedStatus() else state.searchDevices(context)
                         } else {
                             pull = 0f
                         }
@@ -202,7 +205,8 @@ fun DeviceScreen(
         DeviceTopBar(
             onAdd = onAddDevice,
             onRefresh = {
-                if (state.isConnected) state.disconnect() else state.searchDevices(context)
+                // 顶栏刷新按钮与下拉刷新同一口径：已连接刷新状态，未连接才搜索
+                if (state.isConnected) state.refreshConnectedStatus() else state.searchDevices(context)
             },
             onManual = { showManual = true }
         )

@@ -1281,6 +1281,17 @@ class DoukState(
                 // 开关关掉时不做后台短扫：手动打开设备页点「搜索」仍然正常扫，
                 // 但没必要每隔 5 秒把 Wi‑Fi 模块和相机都叫醒。
                 if (!DoukPrefs.autoConnectKnown || known.isEmpty()) continue
+                // 【写死 IP】AP 模式（手机连着相机热点）下跳过端口扫描，直接用写死的 192.168.1.1：
+                // 网段判断是非侵入的（只读本机网卡地址，不碰 TCP 15740）。
+                if (CameraLanProbe.localIpForSubnet(NikonPtpClient.DEFAULT_NIKON_AP_IP) != null) {
+                    if (autoConnectPaused) continue
+                    val nowMs = System.currentTimeMillis()
+                    if (nowMs - lastAutoConnectAttemptAt < DoukPrefs.autoReconnectSeconds * 1000L) continue
+                    lastAutoConnectAttemptAt = nowMs
+                    DoukLog.i("Scan", "WATCHDOG_AP_FIXED", "ip" to NikonPtpClient.DEFAULT_NIKON_AP_IP)
+                    withContext(Dispatchers.Main) { connectSafely(context, NikonPtpClient.DEFAULT_NIKON_AP_IP, skipPreflight = true) }
+                    continue
+                }
                 val hits = runCatching {
                     CameraLanProbe.scan(
                         context = context.applicationContext,
@@ -1337,15 +1348,11 @@ class DoukState(
                             val name = vm.cameraModel.takeIf { it.isNotBlank() && it != "相机未上报" } ?: "相机"
                             lastHint = "已连接：$name"
                         }
-                        // 刚连上的头一轮属性读取常撞在机身忙（大量「相机未上报」）。
-                        // 只有确实还缺项时才补一轮，并且等 6 秒、避开取景和图库枚举：
-                        // 无条件每 2 秒重读一遍 30 多条描述符，会把单线程队列排到几分钟，
-                        // 用户看到的就是「图库不加载、监视一直黑屏」。
+                        // 刚连上的头一轮属性读取常撞在机身忙（大量「相机未上报」），
+                        // 等 2 秒再补一轮，把没读到的项填上。
                         ioScope.launch {
-                            delay(6_000)
-                            if (isConnected && vm.needsPropRefill() &&
-                                !vm.ptpClient.isLiveViewActive.value && !vm.isLoadingStorageFiles
-                            ) {
+                            delay(2_000)
+                            if (isConnected) {
                                 vm.refreshCameraParams(silent = true)
                                 vm.refreshBodyStatus()
                             }
@@ -1353,18 +1360,14 @@ class DoukState(
                     }
                 }
                 if (connected && !wasConnected && DoukPrefs.galleryCameraPreload &&
-                    cameraPhotos.isEmpty() && !vm.isLoadingStorageFiles &&
-                    !vm.ptpClient.isLiveViewActive.value
+                    cameraPhotos.isEmpty() && !vm.isLoadingStorageFiles
                 ) {
                     // 连接瞬间先让属性同步和取景把单线程命令队列用掉：机身一次只处理一条事务，
                     // 三方同时抢的结果就是「连上一次，图库/监视/控制全不能用」。
                     // 预读延后 3 秒、只取 12 张，且不走 AdvancedTransfer；进图库再按页补。
                     ioScope.launch {
                         delay(3_000)
-                        // 用户这时已经在监视页就别抢通道：图库进页面时会自己按页读。
-                        if (isConnected && !vm.ptpClient.isLiveViewActive.value) {
-                            loadCameraPhotos(count = 12, prepareTransfer = false)
-                        }
+                        if (isConnected) loadCameraPhotos(count = 12, prepareTransfer = false)
                     }
                 }
                 if (connected && !wasConnected && DoukPrefs.lockedOnly && DoukPrefs.lockedAutoImport) {
@@ -1477,6 +1480,18 @@ class DoukState(
         lastAutoConnectAttemptAt = now
         val known = DoukPrefs.knownDevices()
         if (known.isEmpty()) return
+        // 【写死 IP】AP 模式（手机连着相机热点）下跳过端口扫描：
+        // 15740 只有一个客户端槽，「建链即关」的探测会被机身记成失败连接。
+        // 用非侵入方式判断（本机是否落在 192.168.1.x 网段，不碰 TCP），
+        // 命中就直接用写死的 192.168.1.1 连，不扫任何端口。
+        val onCameraAp = CameraLanProbe.localIpForSubnet(NikonPtpClient.DEFAULT_NIKON_AP_IP) != null
+        if (onCameraAp) {
+            DoukLog.i("Scan", "AUTO_LOOP_AP_FIXED", "ip" to NikonPtpClient.DEFAULT_NIKON_AP_IP)
+            withContext(Dispatchers.Main) {
+                connectSafely(context, NikonPtpClient.DEFAULT_NIKON_AP_IP, skipPreflight = true)
+            }
+            return
+        }
         val hits = CameraLanProbe.scan(
             context = context.applicationContext,
             timeoutMs = 300,
@@ -1535,6 +1550,14 @@ class DoukState(
             else -> {
                 if (ble.phase.value == com.lutcamera.lutcamerapro.network.nikon.ble.NikonBleGpsClient.Phase.READY) {
                     lastHint = "相机蓝牙已连接，已暂停 Wi‑Fi 搜索（同一时间只保留一路）"
+                    return
+                }
+                // 【写死 IP】AP 直连模式下跳过端口扫描：地址固定 192.168.1.1，
+                // 探测 15740 会被机身记成失败连接（单客户端槽），直接进 PTP 握手。
+                if (connectMode == ConnectMode.WIFI_AP) {
+                    DoukLog.i("Scan", "MANUAL_AP_FIXED", "ip" to NikonPtpClient.DEFAULT_NIKON_AP_IP)
+                    lastHint = "相机热点直连模式，直接用 ${NikonPtpClient.DEFAULT_NIKON_AP_IP} 连接…"
+                    connectSafely(context, NikonPtpClient.DEFAULT_NIKON_AP_IP, skipPreflight = true)
                     return
                 }
                 lastHint = "正在搜索相机…"
@@ -1609,6 +1632,8 @@ class DoukState(
      * 填了别的地址就是明确的覆盖，记忆不再参与。
      */
     private fun resolveApTarget(context: Context, requested: String): Pair<String, String> {
+        // 【写死 IP】AP 模式下不再解析相机 IP（手动/网关/记忆地址全部停用），直接固定 192.168.1.1。
+        /*
         val manual = requested.trim()
         if (manual.isNotEmpty() && manual != NikonPtpClient.DEFAULT_NIKON_AP_IP) return manual to "手动"
         val app = context.applicationContext
@@ -1631,6 +1656,8 @@ class DoukState(
             return remembered to "记忆"
         }
         return NikonPtpClient.DEFAULT_NIKON_AP_IP to "默认"
+        */
+        return NikonPtpClient.DEFAULT_NIKON_AP_IP to "写死"
     }
 
     /** 连上之后把这次的地址落盘，下次当「记忆 IP」用。 */
@@ -1687,6 +1714,11 @@ class DoukState(
             // 诊断日志里的 PREFLIGHT_OK + 4.5s SocketTimeoutException 就是这个形态。
             // 地址用非侵入方式拿：用户填的地址优先，mDNS（UDP，不占 15740）命中再切换。
             if (apMode) {
+                // 【写死 IP】AP 模式下不再用 mDNS 选地址，直接固定 192.168.1.1。
+                val chosen = NikonPtpClient.DEFAULT_NIKON_AP_IP
+                DoukLog.i("Connect", "AP_DIRECT", "target" to chosen,
+                    "note" to "AP 模式写死 IP 192.168.1.1，跳过 mDNS 与 15740 端口探测，保留唯一连接机会给 PTP/IP")
+                /*
                 val mdns = runCatching {
                     withContext(Dispatchers.IO) { PtpIpDiscovery.endpoints(context.applicationContext, 900L) }
                 }.getOrDefault(emptyList())
@@ -1694,6 +1726,7 @@ class DoukState(
                 DoukLog.i("Connect", "AP_DIRECT", "target" to chosen,
                     "mdns" to mdns.joinToString(","),
                     "note" to "AP 模式跳过 15740 端口探测，保留唯一连接机会给 PTP/IP")
+                */
                 // 机身回收上一会话槽要几秒：重试现在放在 PTP 传输层（NikonPtpClient 里
                 // 2 次 × 12 秒 + 3 秒间隔，和实测能连 Z6II 的 NikonLink 同参数），
                 // 这里只发一次连接、把等待窗口给足，不再在外面叠一层重试
@@ -1936,6 +1969,32 @@ class DoukState(
 
     fun dismissLockedImport() {
         lockedImportPrompt = false
+    }
+
+    /**
+     * 【下拉刷新修复】已连接时的「刷新」：只重读机身信息（电量/存储/镜头/参数），
+     * 绝不断开连接、不做端口扫描。旧逻辑下拉刷新直接 disconnect()，用户想刷新
+     * 状态却被断连；而尼康 15740 是单客户端槽，断开后重连还要等机身释放槽位。
+     */
+    fun refreshConnectedStatus() {
+        when {
+            vm.isConnected -> {
+                lastHint = "已连接：正在刷新机身状态…"
+                ioScope.launch {
+                    vm.refreshCameraParams(silent = true)
+                    vm.refreshBodyStatus()
+                    withContext(Dispatchers.Main) {
+                        val name = vm.cameraModel.takeIf { it.isNotBlank() && it != "相机未上报" } ?: "相机"
+                        lastHint = "已连接：$name（状态已刷新）"
+                    }
+                }
+            }
+            usbConnected -> {
+                lastHint = "USB 已连接：正在刷新机身状态…"
+                refreshUsbBody()
+            }
+            else -> Unit
+        }
     }
 
     fun disconnect() {
@@ -2302,10 +2361,10 @@ class DoukState(
     // 枚举目录很便宜（只回句柄），真正贵的是逐张读 ObjectInfo：一次 4000 张等于连发
     // 4000 条 PTP 事务，机身队列被塞满后属性轮询全部超时，整场会话被判掉线。
     // 所以按页读，下拉再扩大窗口。
-    fun loadCameraPhotos(count: Int = DoukPrefs.galleryPageSize, prepareTransfer: Boolean = false) =
+    fun loadCameraPhotos(count: Int = DoukPrefs.galleryPageSize, prepareTransfer: Boolean = true) =
         vm.loadStoragePhotos(prepareTransfer = prepareTransfer, count = count.coerceAtMost(600))
-    /** 用户主动刷新时才强制重枚举；进图库复用会话内缓存。默认不发 0x9010，避免每次打开都多一条慢命令。 */
-    fun refreshCameraPhotos() = vm.loadStoragePhotos(prepareTransfer = false, force = true)
+    /** 用户主动刷新时才强制重枚举；进图库复用会话内缓存 */
+    fun refreshCameraPhotos() = vm.loadStoragePhotos(prepareTransfer = true, force = true)
     val cameraPhotosHasMore: Boolean get() = vm.storageHasMore
 
     val storageMessage: String get() = vm.storageMessage
