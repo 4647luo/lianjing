@@ -68,7 +68,7 @@ class NikonPtpClient {
          * 机身热点模式下这几条要遍历存储卡，照片多的时候一条能跑十几秒；
          * 给 12 秒只会得到一片「Read timed out」，用户看到的就是「连上了但图库全不能用」。
          */
-        private const val QUERY_OP_TIMEOUT_MS = 45_000L
+        private const val QUERY_OP_TIMEOUT_MS = 15_000L
         /**
          * 单条属性描述 / 属性值读取的超时。这几条只是「补一次界面档位」，
          * 机身忙时不值得占用单线程命令队列 45 秒；放弃本条，下一轮再补。
