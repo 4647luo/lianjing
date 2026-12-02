@@ -45,6 +45,6 @@ object SoftApDetector {
         }
     }
 
-    /** 形如 `wlan1 192.168.1.10`；没有热点时返回 null。 */
+    /** 形如 `wlan1 192.168.43.10`；没有热点时返回 null。 */
     fun describe(context: Context?): String? = active(context)?.let { "${it.iface} ${it.ip}" }
 }
