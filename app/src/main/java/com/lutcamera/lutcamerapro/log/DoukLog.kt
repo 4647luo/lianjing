@@ -36,7 +36,7 @@ import java.util.concurrent.LinkedBlockingQueue
  * 3. 设置页仍可手动导出一份。
  *
  * 行格式对齐 GitHub 常见日志库（KLog / Timber）：
- * `11-15 22:19:30.252 W/Scan: NOT_FOUND mode=WIFI_AP nets=wlan1 192.168.125.x`
+ * `11-15 22:19:30.252 W/Scan: NOT_FOUND mode=WIFI_AP nets=wlan1 192.168.1.x`
  */
 object DoukLog {
 
