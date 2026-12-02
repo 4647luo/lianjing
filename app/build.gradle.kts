@@ -1,4 +1,5 @@
 import java.io.FileInputStream
+import java.io.InputStreamReader
 import java.util.Properties
 
 plugins {
@@ -26,7 +27,8 @@ val keystorePropsFile: File? = signingDirs
 
 val keystoreProps = Properties().apply {
     if (keystorePropsFile != null) {
-        FileInputStream(keystorePropsFile).use { load(it) }
+        // 按 UTF-8 读取，签名目录可能位于含中文的路径。
+        InputStreamReader(FileInputStream(keystorePropsFile), Charsets.UTF_8).use { load(it) }
     }
 }
 
