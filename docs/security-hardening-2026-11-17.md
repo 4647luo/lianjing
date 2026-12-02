@@ -60,7 +60,7 @@
 
 - `:app:assembleDebug`：BUILD SUCCESSFUL（build186 最终日志 `_tmp/build186c.log`）。
 - `:app:lintDebug`：BUILD SUCCESSFUL，0 error、51 warning；`SelectedPhotoAccess`、`ExifInterface`、`DefaultLocale`、`ConstantLocale` 四类告警已消失。
-- 真机 `[device-serial]` 安装、启动成功，`topResumedActivity=com.lutcamera.lutcamerapro/.MainActivity`，logcat 无 `FATAL EXCEPTION`。
+- 真机安装、启动成功，`topResumedActivity=com.lutcamera.lutcamerapro/.MainActivity`，logcat 无 `FATAL EXCEPTION`。
 - 启动后新会话日志正常生成：`files/douk-logs/session-20261117-222839.log`，文件头、时间戳、包名、后续连接日志齐全，说明异步写盘链路可用。
 
 ## 明确未做 / 已知剩余项
