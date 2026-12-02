@@ -46,6 +46,6 @@ internal object NikonIdentityRecovery {
             }
         }
         return acknowledgements.firstNotNullOfOrNull { requests[it] }
-            ?: throw IOException("这份日志里没有找到成功握手的 LutCameraPro 身份；请选择以前成功连接时导出的 ZIP")
+            ?: throw IOException("这份日志里没有找到成功握手的相机控制器身份；请选择以前成功连接时导出的 ZIP")
     }
 }

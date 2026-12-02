@@ -127,7 +127,7 @@ fun WatermarkScreen() {
                     paint.color = android.graphics.Color.WHITE
                     paint.textSize = 48f
                     paint.textAlign = android.graphics.Paint.Align.CENTER
-                    canvas.drawText("LutCamera Pro · 边框预览", 600f, 420f, paint)
+                    canvas.drawText("连镜 · 边框预览", 600f, 420f, paint)
                 }
                 withContext(Dispatchers.Main) {
                     previewSourceBitmap = demoBmp
@@ -417,7 +417,7 @@ private fun saveBitmapToGallery(context: Context, bitmap: Bitmap) {
     val values = ContentValues().apply {
         put(MediaStore.MediaColumns.DISPLAY_NAME, filename)
         put(MediaStore.MediaColumns.MIME_TYPE, "image/jpeg")
-        put(MediaStore.MediaColumns.RELATIVE_PATH, "Pictures/LutCameraPro")
+        put(MediaStore.MediaColumns.RELATIVE_PATH, "Pictures/连镜")
     }
     val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
     uri?.let {

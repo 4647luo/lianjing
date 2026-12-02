@@ -304,6 +304,9 @@ internal object PictureControlCodec {
     }
 
     fun fromNikonBytes(bytes: ByteArray, fallbackName: String): PictureControl? {
+        // 0) 标准 NP3：NCP\0 容器 + 392 字节参数区 + 可选 586 字节曲线扩展。
+        //    24Look 这类「灵活颜色」文件就是 978 字节，曲线 257 点、从 460 开始。
+        fromNp3Bytes(bytes, fallbackName)?.let { return it }
         // 1) 文件本身就是一份 614 字节配方
         val direct = payloadAt(bytes, 0)
         if (direct != null) recipeFromBytes(direct, fallbackName)?.let { return it }
@@ -319,6 +322,82 @@ internal object PictureControlCodec {
         val curve = findCurveBlock(bytes) ?: return null
         val nm = asciiName(fallbackName)
         return PictureControl(nm, curve, PictureControlParams(), origin = "尼康文件")
+    }
+
+    /**
+     * 解析尼康 NP3 的 392 字节参数区 + 257 点曲线，转成 App 的 256 点配方。
+     * 24Look 的曲线从 460 开始；有注释块时起点会后移，按库的规则算。
+     */
+    private fun fromNp3Bytes(bytes: ByteArray, fallbackName: String): PictureControl? {
+        if (bytes.size < 392) return null
+        if (bytes[0].toInt() != 'N'.code || bytes[1].toInt() != 'C'.code || bytes[2].toInt() != 'P'.code) {
+            return null
+        }
+        // 只认带 257 点曲线扩展的 NP3；392 字节的无曲线版本交给后面的 614/曲线扫描分支。
+        val hasToneCurve = bytes.size >= 392 + 586 && np3ToneCurveStart(bytes) >= 0
+        if (!hasToneCurve) return null
+        val rawName = buildString {
+            for (i in 24 until minOf(43, bytes.size)) {
+                val b = bytes[i].toInt() and 0xFF
+                if (b == 0) break
+                if (b in 0x20..0x7E) append(b.toChar())
+            }
+        }
+        val sharp = ((bytes[82].toInt() and 0xFF) - 128) / 4f
+        val clarity = ((bytes[92].toInt() and 0xFF) - 128) / 4f
+        val midSharp = ((bytes[242].toInt() and 0xFF) - 128) / 4f
+        val saturation = ((bytes[322].toInt() and 0xFF) - 128) / 100f * 3f
+        val curve = readNp3Curve(bytes)
+        val params = PictureControlParams(
+            sharp = sharp.coerceIn(-3f, 9f),
+            midSharp = midSharp.coerceIn(-5f, 5f),
+            clarity = clarity.coerceIn(-5f, 5f),
+            saturation = saturation.coerceIn(-3f, 3f)
+        )
+        val nm = asciiName(rawName.ifBlank { fallbackName })
+        return PictureControl(nm, curve, params, origin = "尼康 NP3")
+    }
+
+    private fun np3ToneCurveStart(bytes: ByteArray): Int {
+        val base = 392
+        if (bytes.size >= base + 8 && bytes[389].toInt() == 1 && bytes[390].toInt() == 1) {
+            val len = readU32Be(bytes, base)
+            if (len > 0 && len % 2 == 0) {
+                val start = base + 8 + len
+                if (bytes.size >= start + 586 && readU32Be(bytes, start - 4) == 2) return start
+            }
+        }
+        if (bytes.size >= base + 586 && bytes[391].toInt() == 2) return base
+        return -1
+    }
+
+    private fun readNp3Curve(bytes: ByteArray): FloatArray {
+        val start = np3ToneCurveStart(bytes)
+        val delta = if (start > 0) start - 392 else 0
+        val vals = IntArray(257)
+        for (i in 0 until 257) {
+            val off = 460 + delta + i * 2
+            if (off + 1 >= bytes.size) break
+            vals[i] = ((bytes[off].toInt() and 0xFF) shl 8) or (bytes[off + 1].toInt() and 0xFF)
+        }
+        val curve = FloatArray(LUT_POINTS)
+        for (i in 0 until LUT_POINTS) {
+            val pos = i * 256f / 255f
+            val a = pos.toInt().coerceIn(0, 256)
+            val b = (a + 1).coerceAtMost(256)
+            val f = pos - a
+            val v = vals[a] * (1f - f) + vals[b] * f
+            curve[i] = (v / LUT_MAX).coerceIn(0f, 1f)
+        }
+        return curve
+    }
+
+    private fun readU32Be(bytes: ByteArray, off: Int): Int {
+        if (off + 3 >= bytes.size) return -1
+        return ((bytes[off].toInt() and 0xFF) shl 24) or
+            ((bytes[off + 1].toInt() and 0xFF) shl 16) or
+            ((bytes[off + 2].toInt() and 0xFF) shl 8) or
+            (bytes[off + 3].toInt() and 0xFF)
     }
 
     private fun recipeFromBytes(payload: ByteArray, fallbackName: String): PictureControl? {

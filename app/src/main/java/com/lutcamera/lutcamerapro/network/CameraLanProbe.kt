@@ -330,6 +330,19 @@ object CameraLanProbe {
         return matchingNets(ip, nets).minByOrNull { if (it.validated) 1 else 0 }
     }
 
+    /** 指定 [network] 是否包含与 [ip] 同子网的 IPv4 地址。 */
+    fun networkContains(context: Context, network: Network, ip: String): Boolean {
+        val cm = context.applicationContext
+            .getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            ?: return false
+        val lp = runCatching { cm.getLinkProperties(network) }.getOrNull() ?: return false
+        return lp.linkAddresses.any { link ->
+            val addr = link.address as? Inet4Address ?: return@any false
+            val host = addr.hostAddress ?: return@any false
+            SubnetMath.sameSubnet(host, ip, link.prefixLength)
+        }
+    }
+
     private fun matchingNets(ip: String, nets: List<LanNet>): List<LanNet> {
         val target = try { InetAddress.getByName(ip) as? Inet4Address } catch (_: Exception) { null }
             ?: return emptyList()

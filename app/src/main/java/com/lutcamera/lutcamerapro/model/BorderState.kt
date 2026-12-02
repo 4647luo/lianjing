@@ -83,7 +83,7 @@ data class BorderState(
                 val watermarkOffsetX: Float = 0f,
     val watermarkOffsetY: Float = 0f,
     val isCustomWatermark: Boolean = false,
-    val customLine1: String = "LutCamera Pro",
+    val customLine1: String = "连镜",
     val customLine2: String = "Shot on Digital Camera",
     val showLogo: Boolean = true
 )

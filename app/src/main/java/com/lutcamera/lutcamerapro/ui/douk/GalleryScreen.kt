@@ -1016,8 +1016,8 @@ private fun CameraGallery(
         return
     }
 
-    // 「全部」页默认也分页显示：整表逐张读 ObjectInfo 会把机身堵死，
-    // 只有用户在设置里明确打开「一次性加载全部」才自动续读到底。
+    // 关闭「图库图片加载」时只保留最新一批缩略图，不再自动向下加载；
+    // 打开后才按页续读，直到把机身照片全部列出。
     val loadAll = DoukPrefs.galleryLoadAll
     val loaded = state.cameraPhotos
     LaunchedEffect(loadAll, state.isConnected, loaded.size) {
@@ -1025,17 +1025,13 @@ private fun CameraGallery(
             state.loadCameraPhotos(count = state.cameraPhotos.size + DoukPrefs.galleryPageSize)
         }
     }
-    // 「全部」页的下拉续读：每页只多读一页，不再整表重扫。
-    LaunchedEffect(albumFilter, state.isConnected, state.cameraPhotosHasMore) {
-        if (usbMode || albumFilter != null || !state.isConnected) return@LaunchedEffect
-    }
 
-    val displayed = if (loadAll) visibleItems else visibleItems.take(shownCount)
-    val hasMore = state.cameraPhotosHasMore || displayed.size < visibleItems.size
+    val displayed = if (loadAll) visibleItems else visibleItems.take(pageSize)
+    val hasMore = loadAll && (state.cameraPhotosHasMore || displayed.size < visibleItems.size)
 
     PhotoGrid(
         items = displayed,
-                selected = selected,
+        selected = selected,
         headerOverride = "机身照片 ${visibleItems.size} 张（${if (usbMode) "USB PTP" else "Wi‑Fi PTP"}）",
         onOpen = onOpen,
         onLongPress = onLongPress,
@@ -1046,11 +1042,6 @@ private fun CameraGallery(
         onLoadMore = {
             if (loadAll) {
                 state.loadCameraPhotos(count = state.cameraPhotos.size + DoukPrefs.galleryPageSize)
-            } else {
-                shownCount = (shownCount + pageSize).coerceAtMost(600)
-                if (state.cameraPhotosHasMore && !state.vm.isLoadingStorageFiles) {
-                    state.loadCameraPhotos(count = shownCount)
-                }
             }
         },
         loadThumb = { item ->

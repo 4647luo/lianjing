@@ -1,6 +1,7 @@
 package com.lutcamera.lutcamerapro.network
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Test
 
@@ -36,6 +37,25 @@ class NikonProtocolProfileTest {
         val p = NikonProtocols.of("D780")
         assertEquals("dslr-usb", p.id)
         assertEquals(LiveViewFrameOp.LEGACY_ONLY, p.liveViewFrame)
+        assertEquals(0x9203, p.firstLiveViewOpcode)
+        assertFalse(p.allowsExtendedLiveView)
+    }
+
+    @Test
+    fun nikon1UsesLegacyFrameAndConservativeHandles() {
+        val p = NikonProtocols.of("Nikon 1 J5")
+        assertEquals("nikon1", p.id)
+        assertEquals(0x9203, p.firstLiveViewOpcode)
+        assertFalse(p.fastStorageHandles)
+        assertFalse(p.allowsExtendedLiveView)
+    }
+
+    @Test
+    fun genericKeepsOnlineBehavior() {
+        val p = NikonProtocols.of("Z 50II")
+        assertEquals("generic", p.id)
+        assertEquals(0x9428, p.firstLiveViewOpcode)
+        assertEquals(true, p.fastStorageHandles)
     }
 
     @Test

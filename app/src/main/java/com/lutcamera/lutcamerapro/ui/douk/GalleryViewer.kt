@@ -270,11 +270,6 @@ internal fun PhotoViewerScreen(
     var loadingOriginal by remember { mutableStateOf(false) }
     var favorite by remember { mutableStateOf(item.stableKey in GalleryFavorites.all(context)) }
     var more by remember { mutableStateOf(false) }
-    var detail by remember { mutableStateOf(false) }
-    // 「细节查看」：独立一页用 Telephoto 分块渲染，能看到 100% 以上的像素细节。
-    // 不塞进这个看图页，是因为 zoomable 会吞掉包括双击在内的全部手势，
-    // 横滑换图、Live 长按、上滑分享都会被顶掉。
-    var zoomDetail by remember { mutableStateOf(false) }
     var addTo by remember { mutableStateOf(false) }
     var renaming by remember { mutableStateOf(false) }
     var confirmDelete by remember { mutableStateOf(false) }
@@ -416,7 +411,7 @@ internal fun PhotoViewerScreen(
         // 横滑换到另一张时，缩放、旋转、浮层、收藏状态全部按新这张重置
         scale = 1f; offsetX = 0f; offsetY = 0f; rotation = 0f
         dragX = 0f
-        uiHidden = false; more = false; detail = false; editing = false; videoOpen = false
+        uiHidden = false; more = false; editing = false; videoOpen = false
         videoLutMode = false
         wantOriginal = false
         originalLoaded = false
@@ -1505,7 +1500,6 @@ internal fun PhotoViewerScreen(
                         }
                     },
                     onAddTo = { more = false; addTo = true },
-                    onDetail = { more = false; detail = true },
                     onRename = { more = false; renaming = true },
                     onShowOriginal = if (item.origin == "cam" && !item.isVideo && !originalLoaded) {
                         {
@@ -1514,12 +1508,6 @@ internal fun PhotoViewerScreen(
                             scope.launch { fetchOriginal() }
                         }
                     } else null,
-                    onZoomDetail = if (item.isVideo) null else {
-                        {
-                            more = false
-                            zoomDetail = true
-                        }
-                    },
                     onDismiss = { more = false }
                 )
             }
@@ -1618,24 +1606,6 @@ internal fun PhotoViewerScreen(
         )
     }
 
-    if (detail) {
-        DetailPage(
-            item = item,
-            onDismiss = { detail = false }
-        )
-    }
-
-    // 细节查看：独立全屏窗口，手势归 Telephoto，本页的横滑/Live/分享不受影响。
-    // 用当前这张已经解好的高清图；hd 还没跟上这张的话，就先用屏上这张。
-    val zoomSource = if (hdKey == item.stableKey) (hd ?: bitmap) else bitmap
-    if (zoomDetail && zoomSource != null) {
-        ImageDetailScreen(
-            item = item,
-            bitmap = zoomSource,
-            onDismiss = { zoomDetail = false }
-        )
-    }
-
     if (renaming) {
         RenameDialog(
             current = item.fileName,
@@ -1684,10 +1654,8 @@ private fun MoreMenuCard(
     modifier: Modifier = Modifier,
     onSend: () -> Unit,
     onAddTo: () -> Unit,
-    onDetail: () -> Unit,
     onRename: () -> Unit,
     onShowOriginal: (() -> Unit)? = null,
-    onZoomDetail: (() -> Unit)? = null,
     onDismiss: () -> Unit
 ) {
     Column(
@@ -1706,10 +1674,6 @@ private fun MoreMenuCard(
         if (onShowOriginal != null) {
             MenuRow(Icons.Rounded.Image, "显示原图", onShowOriginal)
         }
-        if (onZoomDetail != null) {
-            MenuRow(Icons.Rounded.ZoomIn, "细节查看", onZoomDetail)
-        }
-        MenuRow(Icons.Rounded.Info, "详情", onDetail)
         if (canRename) {
             Box(
                 modifier = Modifier
@@ -2180,6 +2144,7 @@ private fun DetailPage(item: GalleryItem, onDismiss: () -> Unit) {
             // 有 EXIF GPS 才给「拍摄地点」和下面那张小地图
             val latValue = m?.lat
             val lonValue = m?.lon
+            val altitudeValue = m?.altitude
             if (latValue != null && lonValue != null) {
                 val openMap = {
                     val geo = Uri.parse("geo:$latValue,$lonValue?q=$latValue,$lonValue")
@@ -2214,7 +2179,13 @@ private fun DetailPage(item: GalleryItem, onDismiss: () -> Unit) {
                     )
                     Spacer(modifier = Modifier.width(4.dp))
                     Text(
-                        String.format(Locale.US, "%.5f, %.5f", latValue, lonValue),
+                        buildString {
+                            append(String.format(Locale.US, "%.5f, %.5f", latValue, lonValue))
+                            altitudeValue?.let {
+                                append(" · 海拔 ")
+                                append(GalleryFileOps.altitudeText(it))
+                            }
+                        },
                         fontSize = 13.sp,
                         color = Color(0xFF3A7BD5),
                         lineHeight = 20.sp

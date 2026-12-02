@@ -314,7 +314,7 @@ object DoukPrefs {
         get() = str("language", "跟随系统")
         set(v) = putStr("language", v)
 
-    /** GPS 两种附加方式（gpsEnabled 是总开关，关掉后下面全部不生效） */
+    /** GPS 附加方式：导入补 EXIF、蓝牙 GEO、Wi‑Fi/PTP 推送（gpsEnabled 是总开关，关掉后全部不生效） */
     var gpsEnabled: Boolean
         get() = flag("gps_enabled", true)
         set(v) = putFlag("gps_enabled", v)
@@ -324,9 +324,21 @@ object DoukPrefs {
     var gpsAttachImport: Boolean
         get() = flag("gps_import", true)
         set(v) = putFlag("gps_import", v)
+    /** 导入时先弹地点选择：不用手机当前定位，允许手动确认/挑选这次要写入的坐标。 */
+    var gpsChoosePlaceOnImport: Boolean
+        get() = flag("gps_choose_place_on_import", false)
+        set(v) = putFlag("gps_choose_place_on_import", v)
     var gpsAttachBle: Boolean
         get() = flag("gps_ble", false)
         set(v) = putFlag("gps_ble", v)
+    /** Wi‑Fi/PTP 推送时是否先写 0x952A 校时；蓝牙侧另有独立开关。 */
+    var gpsPtpSyncTime: Boolean
+        get() = flag("gps_ptp_sync_time", true)
+        set(v) = putFlag("gps_ptp_sync_time", v)
+    /** 推送间隔（分钟），可选 1/2/3/5/10/30/60。 */
+    var gpsPushIntervalMinutes: Int
+        get() = getInt("gps_push_interval", 5).let { if (it in setOf(1, 2, 3, 5, 10, 30, 60)) it else 5 }
+        set(v) = putInt("gps_push_interval", if (v in setOf(1, 2, 3, 5, 10, 30, 60)) v else 5)
     /** 缺海拔时是否允许调用在线高程服务（会把经纬度发到公开高程接口）；关闭后只用 GPS/气压计/本地缓存。 */
     var onlineElevationEnabled: Boolean
         get() = flag("online_elevation", true)
@@ -441,15 +453,20 @@ object DoukPrefs {
         get() = str("ignored_update_version", "")
         set(v) = putStr("ignored_update_version", v)
 
-    /** 上一次弹出月度赞赏提示的月份（yyyy-MM）；旧版本用，现仅作升级迁移判断。 */
+    /** 上一次弹出月度赞赏提示的月份（yyyy-MM）；旧版本用，仅作升级迁移判断。 */
     var lastSupportPromptMonth: String
         get() = str("last_support_prompt_month", "")
         set(v) = putStr("last_support_prompt_month", v)
 
-    /** 已经提示过赞赏的那次安装时间戳（PackageInfo.firstInstallTime）；同一安装只提示一次。 */
+    /** 旧版本「同一安装只提示一次」记录的安装时间戳；仅作升级迁移判断。 */
     var supportPromptInstall: String
         get() = str("support_prompt_install", "")
         set(v) = putStr("support_prompt_install", v)
+
+    /** 上次弹出赞赏提示的时间戳（毫秒）；每 30 天最多提示一次。 */
+    var lastSupportPromptAt: Long
+        get() = str("last_support_prompt_at", "").toLongOrNull() ?: 0L
+        set(v) = putStr("last_support_prompt_at", v.toString())
 
 
     // ===== 控制页参数排序 / 显示 =====

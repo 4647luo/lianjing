@@ -251,6 +251,31 @@ fun ControlScreen(
                     DropdownMenuItem(
                         text = {
                             Column {
+                                Text("立即推送 GPS 数据", style = DoukType.body, color = DoukColors.textPrimary)
+                                Text(
+                                    when {
+                                        !state.isConnected -> "先连接相机 Wi‑Fi"
+                                        state.vm.ptpGpsStatus.phase ==
+                                            com.lutcamera.lutcamerapro.network.nikon.gps.NikonPtpGpsScheduler.Phase.DISABLED ->
+                                            "先在设置里打开 Wi‑Fi PTP 推送"
+                                        else -> "校时 + 0x9523，把手机当前位置写进机身"
+                                    },
+                                    style = DoukType.label,
+                                    color = DoukColors.textTertiary
+                                )
+                            }
+                        },
+                        enabled = state.isConnected && state.vm.ptpGpsStatus.phase !=
+                            com.lutcamera.lutcamerapro.network.nikon.gps.NikonPtpGpsScheduler.Phase.DISABLED,
+                        onClick = {
+                            showMore = false
+                            state.vm.pushPtpGpsNow()
+                            state.lastHint = "已请求通过 Wi‑Fi PTP 推送 GPS，结果见设置页状态"
+                        }
+                    )
+                    DropdownMenuItem(
+                        text = {
+                            Column {
                                 Text("间隔拍摄", style = DoukType.body, color = DoukColors.textPrimary)
                                 Text(
                                     if (state.intervalRunning) "进行中：${state.intervalProgress}" else "按设定间隔自动按快门，可随时停止",

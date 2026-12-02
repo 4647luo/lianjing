@@ -23,17 +23,17 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 /**
- * 安装满一个月后弹一次「用得怎么样」+ 赞赏码。
+ * 安装满一个月后弹一次「用了一个月，感觉怎么样」+ 赞赏码，之后每 30 天最多一次。
  *
- * 规则：只在首次安装满 30 天之后提示，且同一安装只提示一次；
- * 覆盖升级（firstInstallTime 不变）不会再弹，避免每次更新都打扰。
+ * 规则：首次提示要在安装满 30 天之后；此后按上次提示时间再隔 30 天。
+ * 覆盖升级保留上次提示时间，不会因为更新版本就重新弹。
  * 弹窗是自绘圆角卡片，底部保留「取消 / 保存图片」两个按钮；点空白处或返回键也是取消。
  */
 object SupportReminder {
-    private const val MIN_INSTALL_AGE_MS = 30L * 24 * 60 * 60 * 1000
+    private const val PROMPT_INTERVAL_MS = 30L * 24 * 60 * 60 * 1000
 
     /**
-     * 如果安装已满一个月且本次安装还没提示过，就展示赞赏提示。
+     * 如果已到 1 个月周期且本次周期还没提示过，就展示赞赏提示。
      * @return true 表示弹窗已经展示；调用方应等 onDismiss 后再做下一件事，避免两个对话框叠在一起。
      */
     fun showIfDue(activity: Activity, onDismiss: () -> Unit): Boolean {
@@ -43,23 +43,26 @@ object SupportReminder {
             activity.packageManager.getPackageInfo(activity.packageName, 0).firstInstallTime
         }.getOrDefault(0L)
         if (firstInstall <= 0L) return false
-        if (System.currentTimeMillis() - firstInstall < MIN_INSTALL_AGE_MS) return false
 
-        val shownFor = DoukPrefs.supportPromptInstall
-        if (shownFor == firstInstall.toString()) return false
+        val now = System.currentTimeMillis()
+        val lastPromptAt = DoukPrefs.lastSupportPromptAt
 
-        // 老版本按「每月一次」弹过：升级到本版后直接视为已提示，不再弹。
-        if (shownFor.isBlank() && DoukPrefs.lastSupportPromptMonth.isNotBlank()) {
-            DoukPrefs.supportPromptInstall = firstInstall.toString()
+        // 老版本按「安装满一个月弹一次」提示过：升级后从当前时间重新计 1 个月，避免立刻再弹。
+        if (lastPromptAt <= 0L &&
+            (DoukPrefs.supportPromptInstall.isNotBlank() || DoukPrefs.lastSupportPromptMonth.isNotBlank())
+        ) {
+            DoukPrefs.lastSupportPromptAt = now
             return false
         }
 
+        if (!isDue(now, firstInstall, lastPromptAt)) return false
+
         val qr = runCatching {
-            BitmapFactory.decodeResource(activity.resources, R.drawable.douk_support_qr)
+            BitmapFactory.decodeResource(activity.resources, R.drawable.lenslink_support_qr)
         }.getOrNull() ?: return false
 
         // 先记已提示再弹：即使进程随后被杀，也不会重复弹。
-        DoukPrefs.supportPromptInstall = firstInstall.toString()
+        DoukPrefs.lastSupportPromptAt = now
 
         val density = activity.resources.displayMetrics.density
         val pad = (24 * density).toInt()
@@ -67,7 +70,7 @@ object SupportReminder {
         val corner = 26f * density
 
         val title = TextView(activity).apply {
-            text = "这个月用得怎么样？"
+            text = "用了一个月，感觉怎么样？"
             textSize = 20f
             setTextColor(0xFF16181D.toInt())
             setTypeface(typeface, android.graphics.Typeface.BOLD)
@@ -180,6 +183,14 @@ object SupportReminder {
             setDimAmount(0.55f)
             addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
         }
+        return true
+    }
+
+    /** 纯时间判断，方便单测：安装满 30 天，且距上次提示满 30 天。 */
+    internal fun isDue(now: Long, firstInstall: Long, lastPromptAt: Long): Boolean {
+        if (firstInstall <= 0L) return false
+        if (now - firstInstall < PROMPT_INTERVAL_MS) return false
+        if (lastPromptAt > 0L && now - lastPromptAt < PROMPT_INTERVAL_MS) return false
         return true
     }
 

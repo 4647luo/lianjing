@@ -1,4 +1,4 @@
-package com.lutcamera.lutcamerapro.ui.screens.connect.nikon
+﻿package com.lutcamera.lutcamerapro.ui.screens.connect.nikon
 
 import android.content.Context
 import android.graphics.Bitmap
@@ -14,6 +14,10 @@ import com.lutcamera.lutcamerapro.network.FtpPushReceiver
 import com.lutcamera.lutcamerapro.network.CameraLanProbe
 import com.lutcamera.lutcamerapro.network.NetworkUtils
 import com.lutcamera.lutcamerapro.network.NikonPtpClient
+import com.lutcamera.lutcamerapro.network.NikonSessionPlan
+import com.lutcamera.lutcamerapro.network.NikonSessionRole
+import com.lutcamera.lutcamerapro.ui.douk.NikonModelSpec
+import com.lutcamera.lutcamerapro.network.nikon.gps.NikonPtpGpsScheduler
 import com.lutcamera.lutcamerapro.ui.screens.connect.wired.SaveMode
 import com.lutcamera.lutcamerapro.model.CameraBrand
 import com.lutcamera.lutcamerapro.model.CameraStorageFile
@@ -97,7 +101,7 @@ class NikonViewModel : ViewModel() {
     var isConnecting by mutableStateOf(false)
         private set
 
-    /** 首次连接失败后自动换 socket 重连的次数（对齐 Z Console 的 RefreshingSocketRoute）。 */
+    /** 首次连接失败后自动换 socket 重连的次数（对齐公开实现的 RefreshingSocketRoute）。 */
     private var connectRetryCount = 0
 
     /**
@@ -130,11 +134,27 @@ class NikonViewModel : ViewModel() {
     var autoTransferStatus by mutableStateOf("自动回传已关闭")
         private set
     fun setAutoTransfer(enabled: Boolean) {
-        if (autoTransferOnShutter == enabled && ptpClient.autoTransferJpeg == enabled) return
         autoTransferOnShutter = enabled
         ptpClient.autoTransferJpeg = enabled
-        autoTransferStatus = if (enabled) "等待新照片；相机请设置 JPG 或 RAW+JPG，并开启自动上传" else "自动回传已关闭"
+        applyAutoTransferFormats()
+        // FTP 接收口与 PTP 自动回传共用这个总开关：关掉时立刻停监听，
+        // 打开且已连接时立即补起监听，避免“开关关了相机仍能推进来”的旧状态。
+        if (enabled) {
+            if (isConnected && cameraIp.isNotBlank()) FtpPushReceiver.startReceiver(ftpPort, cameraIp)
+        } else {
+            FtpPushReceiver.stopReceiver()
+        }
+        autoTransferStatus = if (enabled) "等待新照片；按当前图片/视频格式自动回传" else "自动回传已关闭"
         addLog(autoTransferStatus)
+    }
+
+    /** 把设置页的图片/视频格式同步到事件通道，避免「界面选了不下载、事件照样拉整段」。 */
+    private fun applyAutoTransferFormats() {
+        val fmt = com.lutcamera.lutcamerapro.ui.douk.DoukPrefs.downloadFormat
+        ptpClient.autoTransferJpegFormat = fmt in setOf("JPG", "JPG + RAW", "全部格式")
+        ptpClient.autoTransferRawFormat = fmt in setOf("RAW", "JPG + RAW", "全部格式")
+        val videoFmt = com.lutcamera.lutcamerapro.ui.douk.DoukPrefs.downloadVideoFormat
+        ptpClient.autoTransferVideo = videoFmt != "不下载"
     }
 
     // 照片回传保存策略（仅原始 / 仅LUT / 双保存）
@@ -143,7 +163,7 @@ class NikonViewModel : ViewModel() {
     private data class PhotoSettings(
         val lut: LutData?, val intensity: Float, val autoLut: Boolean,
         val autoBorder: Boolean, val mode: SaveMode, val border: BorderState?, val xmp: XmpData?,
-        val originalRelativePath: String = "Pictures/LutCameraPro/Originals",
+        val originalRelativePath: String = "Pictures/连镜/Originals",
         val thumbnailOnly: Boolean = false
     )
     private data class PhotoJob(val entry: PhotoInbox.Entry, val settings: PhotoSettings)
@@ -507,14 +527,35 @@ class NikonViewModel : ViewModel() {
     // 尼康式 PTP 客户端实例
                 val ptpClient = NikonPtpClient()
 
+    /** Wi‑Fi/PTP GPS 的最近状态，设置页直接读它。 */
+    var ptpGpsStatus by mutableStateOf(NikonPtpGpsScheduler.Status())
+        private set
+    private val ptpGpsScheduler = NikonPtpGpsScheduler(
+        client = ptpClient,
+        scope = viewModelScope,
+        contextProvider = { appContext },
+        onStatus = { status ->
+            viewModelScope.launch(Dispatchers.Main) { ptpGpsStatus = status }
+        }
+    )
+
     init {
+        ptpGpsScheduler.setIntervalMinutes(com.lutcamera.lutcamerapro.ui.douk.DoukPrefs.gpsPushIntervalMinutes)
+        ptpGpsScheduler.setSyncTime(com.lutcamera.lutcamerapro.ui.douk.DoukPrefs.gpsPtpSyncTime)
+        ptpGpsScheduler.setEnabled(
+            com.lutcamera.lutcamerapro.ui.douk.DoukPrefs.gpsEnabled &&
+                com.lutcamera.lutcamerapro.ui.douk.DoukPrefs.gpsAttachCamera
+        )
+
         // App 重启后设置页里的开关仍然是开的，但 PTP 客户端的自动回传标记会回到 false；
         // 这里按已保存的设置同步一次，否则事件通道收到新照片也会被直接丢掉。
         val wanted = com.lutcamera.lutcamerapro.ui.douk.DoukPrefs.autoDownload &&
-            com.lutcamera.lutcamerapro.ui.douk.DoukPrefs.downloadFormat != "不下载"
+            (com.lutcamera.lutcamerapro.ui.douk.DoukPrefs.downloadFormat != "不下载" ||
+                com.lutcamera.lutcamerapro.ui.douk.DoukPrefs.downloadVideoFormat != "不下载")
         autoTransferOnShutter = wanted
         ptpClient.autoTransferJpeg = wanted
-        autoTransferStatus = if (wanted) "等待新照片；相机请设置 JPG 或 RAW+JPG，并开启自动上传" else "自动回传已关闭"
+        applyAutoTransferFormats()
+        autoTransferStatus = if (wanted) "等待新照片；按当前图片/视频格式自动回传" else "自动回传已关闭"
     }
 
     // 实时图传流
@@ -523,6 +564,9 @@ class NikonViewModel : ViewModel() {
     val liveMetrics = ptpClient.metrics
     val connectionStage = ptpClient.connectionStage
     val actualCameraLabel = ptpClient.cameraLabel
+    /** 当前 PTP/IP 会话角色；连接成功后按相机真实操作码回写。 */
+    val sessionPlan = ptpClient.sessionPlan
+    val restrictedSession = ptpClient.restrictedSession
     var connectionMode by mutableStateOf(NikonPtpClient.ConnectionMode.CAMERA_AP)
     var compressionDesc by mutableStateOf<NikonPtpClient.PropDesc?>(null)
         private set
@@ -666,6 +710,10 @@ class NikonViewModel : ViewModel() {
 
     // 相机型号与曝光三要素
                 var cameraModel by mutableStateOf("Nikon Z6 II")
+    /** 最近一次真实连接读到的机型，用于下一次按机型选择 PTP 会话；默认值不能拿来判定。 */
+    private var lastConnectedModel by mutableStateOf("")
+    /** 与 [lastConnectedModel] 对应的相机地址，避免把上一台机器的型号套到另一台 IP 上。 */
+    private var lastConnectedIp by mutableStateOf("")
     var shutterSpeed by mutableStateOf("1/250s")
     var aperture by mutableStateOf("F2.8")
     var iso by mutableStateOf("ISO 400")
@@ -797,6 +845,8 @@ class NikonViewModel : ViewModel() {
     fun switchBrand(brand: CameraBrand) {
         currentBrand = brand
         cameraModel = brand.defaultModels.firstOrNull() ?: brand.displayName
+        lastConnectedModel = ""
+        lastConnectedIp = ""
         if (wirelessMode == WirelessSubMode.AP_DIRECT) {
             cameraIp = brand.defaultApIp
         }
@@ -942,6 +992,42 @@ class NikonViewModel : ViewModel() {
     }
 
     /**
+     * 连接前按「已知机型 + 当前拓扑」给出会话计划。
+     *
+     * 已知机型优先取最近一次真实连接读到的型号，其次取本机保存的设备记录；
+     * 都没有时返回 null 机型，按 SmartDevice 协商，最后由相机回的操作码纠正。
+     */
+    private fun sessionPlanFor(target: String): NikonSessionPlan {
+        val stored = runCatching {
+            com.lutcamera.lutcamerapro.ui.douk.DoukPrefs.knownDevices()
+                .firstOrNull { it.ip == target }?.model
+        }.getOrNull()
+        val model = stored?.takeIf { it.isNotBlank() }
+            ?: lastConnectedModel.takeIf { it.isNotBlank() && target == lastConnectedIp }
+        val spec = NikonModelSpec.of(model)
+        val role = NikonModelSpec.sessionRole(spec, connectionMode)
+            ?: NikonSessionRole.SMART_DEVICE
+        val channel = when (connectionMode) {
+            NikonPtpClient.ConnectionMode.CAMERA_AP -> "相机热点"
+            NikonPtpClient.ConnectionMode.PHONE_HOTSPOT -> "手机热点"
+            NikonPtpClient.ConnectionMode.ROUTER -> "路由器/局域网"
+        }
+        val modelLabel = spec?.label ?: model?.takeIf { it.isNotBlank() } ?: "未识别机型"
+        val reason = when {
+            role == NikonSessionRole.COMPUTER ->
+                "$modelLabel + $channel：机型判定只能走相机端的 Computer 受限会话（可读图，控制/GPS 不可用）"
+            spec?.gen == NikonModelSpec.Gen.SECOND && connectionMode == NikonPtpClient.ConnectionMode.CAMERA_AP ->
+                "$modelLabel + $channel：旧 Z 的相机热点按 SmartDevice 会话连接"
+            else ->
+                "$modelLabel + $channel：按智能设备会话连接，若相机回受限命令集再按实际能力降级"
+        }
+        return when (role) {
+            NikonSessionRole.COMPUTER -> NikonSessionPlan.computer(reason)
+            NikonSessionRole.SMART_DEVICE -> NikonSessionPlan.smartDevice(reason)
+        }
+    }
+
+    /**
      * 连接入口。
      *
      * [skipPreflight]：调用方（自动扫描/配对后重连）已经用 TCP 探过 15740，跳过这里的预检，
@@ -953,7 +1039,8 @@ class NikonViewModel : ViewModel() {
         // 相机拍完不会回传。选了「不下载」或总开关关闭时保持关闭。
         setAutoTransfer(
             com.lutcamera.lutcamerapro.ui.douk.DoukPrefs.autoDownload &&
-                com.lutcamera.lutcamerapro.ui.douk.DoukPrefs.downloadFormat != "不下载"
+                (com.lutcamera.lutcamerapro.ui.douk.DoukPrefs.downloadFormat != "不下载" ||
+                    com.lutcamera.lutcamerapro.ui.douk.DoukPrefs.downloadVideoFormat != "不下载")
         )
         val target = cameraIp.trim()
         // 同一台相机、会话还活着：不要重新握手。重握手会关掉旧事件通道，
@@ -1116,6 +1203,7 @@ class NikonViewModel : ViewModel() {
             context = appContext,
             cameraIp = cameraIp,
             mode = connectionMode,
+            session = sessionPlanFor(cameraIp),
             listener = object : NikonPtpClient.NikonEventListener {
                 override fun onConnected() {
                     releaseConnectSlot()
@@ -1124,14 +1212,23 @@ class NikonViewModel : ViewModel() {
                         isConnecting = false
                         isConnected = true
                         cameraModel = ptpClient.cameraLabel.value.ifBlank { "Nikon（型号未返回）" }
+                        lastConnectedModel = ptpClient.cameraLabel.value.substringBefore(" · ").trim()
+                        lastConnectedIp = cameraIp
                         connectedAtMs = System.currentTimeMillis()
                         lockedBaseline = null
                         addLogInner("连接成功: ${currentBrand.displayName} $cameraModel ($cameraIp)")
                         addLogInner("获取相机信息: 机身型号 $cameraModel, 协议端口 ${currentBrand.defaultPort}")
+                        val session = ptpClient.sessionPlan.value
+                        addLogInner("PTP 会话: ${session?.label ?: "未知"}；${session?.reason ?: "未记录判定原因"}")
                         addLogInner(if (ptpClient.canControlCamera) "正在从相机同步曝光参数..." else "基础连接已建立，控制权限尚未确认；暂停曝光同步")
-                        _uiEvent.send(NikonUiEvent.ShowToast("🟢 ${currentBrand.displayName} 相机连接成功"))
+                        _uiEvent.send(NikonUiEvent.ShowToast(
+                            if (ptpClient.restrictedSession.value) "🟢 ${currentBrand.displayName} 已连接（电脑受限：仅可读图）"
+                            else "🟢 ${currentBrand.displayName} 相机连接成功"
+                        ))
                         // 必须等 isConnected 置真之后再拉机身状态，否则 refreshBodyStatus 一进来就 return
                         refreshBodyStatus()
+                        // 电脑受限会话只能读图；GPS 推送会被机身拒绝，不要再启动调度器制造无意义的失败日志。
+                        if (ptpClient.canControlCamera) ptpGpsScheduler.onConnected()
                     }
                     // 连接成功后拉取相机的曝光档位枚举与当前值
                 if (ptpClient.canControlCamera) viewModelScope.launch(Dispatchers.IO) {
@@ -1154,6 +1251,7 @@ class NikonViewModel : ViewModel() {
                     // 握手阶段就失败（还没连上过）才值得自动重连；已经连上又掉线不算。
                     val failedWhileConnecting = isConnecting && !isConnected
                     stopParamPolling()
+                    ptpGpsScheduler.onDisconnected()
                     viewModelScope.launch(Dispatchers.Main) {
                         runCatching { FtpPushReceiver.stopReceiver() }
                         pairingCode = null; pairingVersion = null
@@ -1185,6 +1283,11 @@ class NikonViewModel : ViewModel() {
                     viewModelScope.launch(Dispatchers.Main) { autoTransferStatus = message }
                 }
                 override suspend fun onAutoJpegReceived(fileName: String, jpegBytes: ByteArray) {
+                    val format = com.lutcamera.lutcamerapro.ui.douk.DoukPrefs.downloadFormat
+                    if (format == "RAW" || format == "不下载") {
+                        addLogInner("自动下载设置不收 JPG，跳过：$fileName")
+                        return
+                    }
                     receivePhoto(fileName, jpegBytes)
                 }
 
@@ -1199,6 +1302,10 @@ class NikonViewModel : ViewModel() {
                         addLogInner("RAW 已自动保存：$fileName")
                         autoTransferStatus = "RAW 已自动保存：$fileName"
                     }
+                }
+
+                override suspend fun onAutoVideoReceived(fileName: String, handle: Int) {
+                    saveAutoVideo(fileName, handle)
                 }
                 override fun onPhotoReceived(fileName: String, jpegBytes: ByteArray) {
                     if (!autoTransferOnShutter) {
@@ -1219,6 +1326,11 @@ class NikonViewModel : ViewModel() {
                                 addLogInner("📷 新照片已入列：${file.fileName}")
                             }
                         }
+                        // 机身实体快门也走这个事件：打开快速预览时直接抓最新一张的缩略图，
+                        // 不依赖「自动下载」是否打开。
+                        if (com.lutcamera.lutcamerapro.ui.douk.DoukPrefs.capturePreview) {
+                            publishPreview(file)
+                        }
                     }
                 }
             }
@@ -1227,6 +1339,7 @@ class NikonViewModel : ViewModel() {
 
     fun disconnect() {
         stopParamPolling()
+        ptpGpsScheduler.onDisconnected()
         modeRefreshJob?.cancel()
         modeRefreshJob = null
         pairingCode = null; pairingVersion = null
@@ -1253,6 +1366,29 @@ class NikonViewModel : ViewModel() {
             }
         }
     }
+
+    // ===== Wi‑Fi/PTP GPS =====
+
+    /** 设置页开关：连接相机 Wi‑Fi 后通过 PTP 推送手机定位。 */
+    fun setPtpGpsEnabled(enabled: Boolean) {
+        com.lutcamera.lutcamerapro.ui.douk.DoukPrefs.gpsAttachCamera = enabled
+        ptpGpsScheduler.setEnabled(
+            enabled && com.lutcamera.lutcamerapro.ui.douk.DoukPrefs.gpsEnabled
+        )
+    }
+
+    fun setPtpGpsIntervalMinutes(minutes: Int) {
+        com.lutcamera.lutcamerapro.ui.douk.DoukPrefs.gpsPushIntervalMinutes = minutes
+        ptpGpsScheduler.setIntervalMinutes(minutes)
+    }
+
+    /** PTP 推送前是否先写 0x952A 校时。 */
+    fun setPtpGpsSyncTime(enabled: Boolean) {
+        com.lutcamera.lutcamerapro.ui.douk.DoukPrefs.gpsPtpSyncTime = enabled
+        ptpGpsScheduler.setSyncTime(enabled)
+    }
+
+    fun pushPtpGpsNow() = ptpGpsScheduler.pushNow()
 
     // ===== 相机真实档位（GetDevicePropDesc 枚举）同步与编解码 =====
 
@@ -1406,7 +1542,7 @@ class NikonViewModel : ViewModel() {
     }
 
     private suspend fun readPropBytes(prop: Int): ByteArray? =
-        runCatching { ptpClient.getDevicePropValue(prop.toShort()) }.getOrNull()
+        runCatching { ptpClient.getDevicePropValue(prop) }.getOrNull()
 
     private fun leU16(bytes: ByteArray): Long? {
         if (bytes.size < 2) return null
@@ -1658,6 +1794,23 @@ class NikonViewModel : ViewModel() {
     private fun handleReceivedPhotoFile(fileName: String, file: File) {
         viewModelScope.launch(Dispatchers.IO) {
             try {
+                val ext = fileName.substringAfterLast('.', "").lowercase()
+                // FTP 口只接相机推来的照片；视频统一走 PTP 事件流，避免这里把视频当 JPEG 解码。
+                if (ext in setOf("mov", "mp4")) {
+                    addLogInner("FTP 暂不接收视频，已跳过：$fileName")
+                    return@launch
+                }
+                val format = com.lutcamera.lutcamerapro.ui.douk.DoukPrefs.downloadFormat
+                val isRaw = ext in setOf("nef", "nrw", "dng")
+                val allowed = if (isRaw) {
+                    format == "RAW" || format == "JPG + RAW" || format == "全部格式"
+                } else {
+                    format == "JPG" || format == "JPG + RAW" || format == "全部格式"
+                }
+                if (!allowed) {
+                    addLogInner("FTP 收到 $fileName，但图片格式设置为「$format」，已跳过")
+                    return@launch
+                }
                 receivePhoto(fileName, file)
             } catch (e: CancellationException) {
                 throw e
@@ -1867,6 +2020,80 @@ class NikonViewModel : ViewModel() {
         }
     }
 
+    /**
+     * 试验：把文件原始字节原样写进指定槽，不做 614 转换。
+     * 只用于确认 0x90CD 是否接受 NP3 978 字节载荷；写前备份，失败自动回滚。
+     */
+    fun importRawPictureControl(slotIndex: Int, bytes: ByteArray, label: String, onResult: (String) -> Unit) {
+        if (!isConnected) {
+            onResult("未连接相机")
+            return
+        }
+        if (slotIndex !in 1..PICCTRL_CUSTOM_COUNT) {
+            onResult("槽位只能是 C-1 ~ C-9")
+            return
+        }
+        if (picCtrlBusy) {
+            onResult("上一个操作还在进行，稍等一下")
+            return
+        }
+        picCtrlBusy = true
+        picCtrlMessage = "正在原样写入 C-$slotIndex"
+        viewModelScope.launch(Dispatchers.IO) {
+            val ctx = appContext
+            val code = PICCTRL_CUSTOM_FIRST + slotIndex - 1
+            val before = readSlotRaw(slotIndex)
+            if (ctx != null) {
+                PicCtrlBackupStore.save(
+                    ctx, slotIndex, before,
+                    PictureControlCodec.slotName(before), System.currentTimeMillis()
+                )
+            }
+            val res = runCatching { ptpClient.writePicCtrlData(code, bytes) }.getOrDefault(-1)
+            addLogInner(
+                "PICCTRL RAW IMPORT C-$slotIndex(0x%02X) label=%s code=0x%04X size=%d".format(
+                    code, label, res, bytes.size
+                )
+            )
+            var after: ByteArray? = null
+            if (res == 0x2001) {
+                delay(250L)
+                after = readSlotRaw(slotIndex)
+            }
+            val text = when {
+                res != 0x2001 -> {
+                    val rb = rollbackRaw(slotIndex, before)
+                    "原样写入被拒：0x%04X（已回滚：%s）".format(res, rb)
+                }
+                after != null -> "原样写入返回成功，读回 ${after.size} 字节「${PictureControlCodec.slotName(after)}」"
+                else -> "原样写入返回成功，但读回失败"
+            }
+            addLogInner("PICCTRL RAW IMPORT RESULT C-$slotIndex $text")
+            withContext(Dispatchers.Main) {
+                picCtrlBusy = false
+                picCtrlMessage = text
+                onResult(text)
+                loadPicCtrlSlots()
+            }
+        }
+    }
+
+    /** 把 C-1..C-9 中的一个槽设为机身当前优化校准（0xD200）。 */
+    fun activatePicCtrlSlot(slotIndex: Int, onResult: (String) -> Unit) {
+        if (!isConnected) { onResult("未连接相机"); return }
+        if (slotIndex !in 1..PICCTRL_CUSTOM_COUNT) { onResult("槽位只能是 C-1 ~ C-9"); return }
+        viewModelScope.launch(Dispatchers.IO) {
+            val profileId = 200 + slotIndex
+            val ok = runCatching { ptpClient.setActivePictureControl(profileId) }.getOrDefault(false)
+            val text = if (ok) "已把 C-$slotIndex 设为当前优化校准" else "切换失败：相机当前模式可能不允许切优化校准"
+            addLogInner("PICCTRL_ACTIVATE C-$slotIndex profile=$profileId ok=$ok")
+            withContext(Dispatchers.Main) {
+                picCtrlMessage = text
+                onResult(text)
+            }
+        }
+    }
+
     /** 回滚一个槽：备份是 614 配方就写回去，备份记录为「原本为空」就删槽。 */
     fun rollbackPicCtrlSlot(slotIndex: Int, onResult: (String) -> Unit) {
         if (!isConnected) {
@@ -2052,8 +2279,11 @@ class NikonViewModel : ViewModel() {
             as? android.location.LocationManager ?: return null
         val cached = runCatching { lm.getLastKnownLocation(android.location.LocationManager.GPS_PROVIDER) }.getOrNull()
             ?: runCatching { lm.getLastKnownLocation(android.location.LocationManager.NETWORK_PROVIDER) }.getOrNull()
-        cached?.let { return it.latitude to it.longitude }
-        return freshLocation(lm)
+        // 缓存的定位可能是几小时前的：5 分钟内才算「手机当前定位」，否则同步取一次新鲜坐标。
+        if (cached != null && System.currentTimeMillis() - cached.time <= 5 * 60 * 1000L) {
+            return cached.latitude to cached.longitude
+        }
+        return freshLocation(lm) ?: cached?.let { it.latitude to it.longitude }
     }
 
     private fun freshLocation(lm: android.location.LocationManager): Pair<Double, Double>? {
@@ -2120,17 +2350,37 @@ class NikonViewModel : ViewModel() {
         }
     }
 
+    /** 导入时手动选择地点：同一批导入只弹一次，确认后统一写入。 */
+    var manualGpsPrompt by mutableStateOf<Pair<Double, Double>?>(null)
+        private set
+    var manualGpsCount by mutableIntStateOf(0)
+        private set
+    private val manualGpsPaths = mutableListOf<String>()
+
     /** 导入照片落盘后补写 EXIF GPS（设置里「导入图片时附加手机 GPS」打开才写） */
     private fun stampGpsIfEnabled(pathOrUri: String) {
         if (!com.lutcamera.lutcamerapro.ui.douk.DoukPrefs.gpsEnabled) return
         if (!com.lutcamera.lutcamerapro.ui.douk.DoukPrefs.gpsAttachImport) return
+        if (com.lutcamera.lutcamerapro.util.PhotoGpsStamp.hasLocation(appContext, pathOrUri)) {
+            addLogInner("照片已有定位，保留原坐标：${displayNameOf(pathOrUri)}")
+            return
+        }
         val (lat, lon) = lastKnownLatLon() ?: run {
             addLogInner("未取到手机定位，照片未附加 GPS")
             return
         }
-        val displayName = if (pathOrUri.startsWith("content://", true)) {
-            android.net.Uri.parse(pathOrUri).lastPathSegment ?: pathOrUri
-        } else java.io.File(pathOrUri).name
+        if (com.lutcamera.lutcamerapro.ui.douk.DoukPrefs.gpsChoosePlaceOnImport) {
+            val count = synchronized(manualGpsPaths) {
+                manualGpsPaths.add(pathOrUri)
+                manualGpsPaths.size
+            }
+            viewModelScope.launch(Dispatchers.Main) {
+                manualGpsCount = count
+                if (manualGpsPrompt == null) manualGpsPrompt = lat to lon
+            }
+            return
+        }
+        val displayName = displayNameOf(pathOrUri)
         val stamped = com.lutcamera.lutcamerapro.util.PhotoGpsStamp.stamp(
             appContext, pathOrUri, lat, lon
         )
@@ -2140,6 +2390,38 @@ class NikonViewModel : ViewModel() {
             addLogInner("JPG / HEIC 可写 GPS，RAW 与视频不支持写入定位：$displayName")
         }
     }
+
+    /** 手动地点确认：把这一批待写 GPS 的路径统一写成用户确认的坐标。 */
+    fun confirmManualGps(latitude: Double, longitude: Double) {
+        val paths = synchronized(manualGpsPaths) {
+            manualGpsPaths.toList().also { manualGpsPaths.clear() }
+        }
+        manualGpsPrompt = null
+        manualGpsCount = 0
+        if (paths.isEmpty()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            var ok = 0
+            paths.forEach { path ->
+                if (com.lutcamera.lutcamerapro.util.PhotoGpsStamp.stamp(
+                        appContext, path, latitude, longitude
+                    )
+                ) ok++
+            }
+            addLogInner("已按选择的地点写入 $ok/${paths.size} 张照片")
+        }
+    }
+
+    fun dismissManualGps() {
+        synchronized(manualGpsPaths) { manualGpsPaths.clear() }
+        manualGpsPrompt = null
+        manualGpsCount = 0
+        addLogInner("已跳过本次导入的 GPS 写入")
+    }
+
+    private fun displayNameOf(pathOrUri: String): String =
+        if (pathOrUri.startsWith("content://", true)) {
+            android.net.Uri.parse(pathOrUri).lastPathSegment ?: pathOrUri
+        } else java.io.File(pathOrUri).name
 
     fun downloadStorageFile(
         context: Context,
@@ -2242,8 +2524,8 @@ class NikonViewModel : ViewModel() {
             }.getOrNull()
             baseline.complete(base)
             addLogInner(
-                if (base == null) "锁定文件分界读取失败，将按连接时间判断新增"
-                else "已记录连接时锁定文件 ${base.size} 个"
+                if (base == null) "保护文件分界读取失败，将按连接时间判断新增"
+                else "已记录连接时保护文件 ${base.size} 个"
             )
         }
     }
@@ -2265,10 +2547,13 @@ class NikonViewModel : ViewModel() {
         scanCount: Int = 4000,
         dedupeHandled: Boolean = true,
         /** 后台巡检用：没有新东西就不写日志，避免每几秒刷一行 */
-        quiet: Boolean = false
+        quiet: Boolean = false,
+        /** 只统计这次会导入多少个，不真正下载；用于「导入前询问」只在有文件时弹窗。 */
+        probeOnly: Boolean = false,
+        onCount: ((Int) -> Unit)? = null
     ) {
         if (!isConnected) {
-            lockedImportStatus = "相机未连接，无法导入锁定照片"
+            lockedImportStatus = "相机未连接，无法导入保护文件"
             onDone?.invoke(0)
             return
         }
@@ -2279,7 +2564,7 @@ class NikonViewModel : ViewModel() {
             return
         }
         isImportingLocked = true
-        lockedImportStatus = "正在读取相机文件列表…"
+        if (!probeOnly) lockedImportStatus = "正在读取相机文件列表…"
         viewModelScope.launch(Dispatchers.IO) {
             var success = 0
             try {
@@ -2290,7 +2575,14 @@ class NikonViewModel : ViewModel() {
                 val lkFormat = com.lutcamera.lutcamerapro.ui.douk.DoukPrefs.lockedFormat
                 val includeJpg = lkFormat != "不下载" && lkFormat != "RAW"
                 val includeRaw = lkFormat == "RAW" || lkFormat == "JPG + RAW" || lkFormat == "全部格式"
-                val includeVideo = com.lutcamera.lutcamerapro.ui.douk.DoukPrefs.lockedVideoFormat != "不下载"
+                val lkVideoFormat = com.lutcamera.lutcamerapro.ui.douk.DoukPrefs.lockedVideoFormat
+                fun videoMatches(file: com.lutcamera.lutcamerapro.model.CameraStorageFile): Boolean =
+                    when (lkVideoFormat) {
+                        "MOV" -> file.extension == "mov"
+                        "MP4" -> file.extension == "mp4"
+                        "全部格式" -> true
+                        else -> false
+                    }
                 // 落盘前先按磁盘现状判重：老版本下到 LutCameraPro、或手工导入过的同名同尺寸文件
                 // 从来没进过去重记录，只靠 key 去重会再下一份 (1).JPG，所以这里加一层磁盘索引。
                 val diskIndex = if (dedupeHandled) {
@@ -2308,7 +2600,7 @@ class NikonViewModel : ViewModel() {
                 }
                 val lockedByFormat = lockedCandidates.filter { file ->
                     when {
-                        file.isVideo -> includeVideo
+                        file.isVideo -> videoMatches(file)
                         file.isRaw -> includeRaw
                         else -> includeJpg
                     }
@@ -2334,8 +2626,12 @@ class NikonViewModel : ViewModel() {
                 } else {
                     lockedAll
                 }
+                if (probeOnly) {
+                    withContext(Dispatchers.Main) { onCount?.invoke(locked.size) }
+                    return@launch
+                }
                 if (!quiet) addLogInner(
-                    "锁定文件：总计 ${lockedCandidates.size} 个" +
+                    "保护文件：总计 ${lockedCandidates.size} 个" +
                         "（JPG/HEIF ${lockedCandidates.count { !it.isRaw && !it.isVideo }}，" +
                         "RAW ${lockedCandidates.count { it.isRaw }}，" +
                         "视频 ${lockedCandidates.count { it.isVideo }}），" +
@@ -2345,20 +2641,20 @@ class NikonViewModel : ViewModel() {
                 if (locked.isEmpty()) {
                     withContext(Dispatchers.Main) {
                         lockedImportStatus = when {
-                            lockedCandidates.isEmpty() -> "相机里没有找到锁定文件；请确认已在机身上给照片加锁"
-                            lockedByFormat.isEmpty() -> "发现 ${lockedCandidates.size} 个锁定文件，但当前格式设置是「$lkFormat」；" +
+                            lockedCandidates.isEmpty() -> "相机里没有找到保护文件；请确认已在机身上把照片设为保护"
+                            lockedByFormat.isEmpty() -> "发现 ${lockedCandidates.size} 个保护文件，但当前格式设置是「$lkFormat」；" +
                                 "到设置-下载保护文件把图片格式改成 RAW / JPG + RAW，视频格式改成非「不下载」"
-                            lockedAll.isNotEmpty() -> "本次连接后没有新增锁定文件（已导入过的不会重复下载）"
-                            else -> "锁定文件都已导入过（手机上已有 ${alreadyOnDisk.size} 个），不会重复下载"
+                            lockedAll.isNotEmpty() -> "本次连接后没有新增保护文件（已导入过的不会重复下载）"
+                            else -> "保护文件都已导入过（手机上已有 ${alreadyOnDisk.size} 个），不会重复下载"
                         }
                     }
                     return@launch
                 }
                 withContext(Dispatchers.Main) {
                     lockedImportStatus = if (onlyAfterConnect) {
-                        "找到 ${locked.size} 个连接后新增的锁定文件，开始导入…"
+                        "找到 ${locked.size} 个连接后新增的保护文件，开始导入…"
                     } else {
-                        "找到 ${locked.size} 个锁定文件，开始导入…"
+                        "找到 ${locked.size} 个保护文件，开始导入…"
                     }
                 }
                 locked.forEachIndexed { index, file ->
@@ -2366,42 +2662,47 @@ class NikonViewModel : ViewModel() {
                     withContext(Dispatchers.Main) {
                         lockedImportStatus = "正在导入 ${index + 1}/${locked.size}：${file.fileName}"
                     }
-                    val bytes = ptpClient.downloadCameraPhoto(file.handle)
-                    if (bytes == null || bytes.isEmpty()) {
-                        addLogInner("锁定照片下载失败：${file.fileName}")
-                        return@forEachIndexed
-                    }
                     var failure: String? = null
-                    val saved = if (file.isRaw || file.isVideo) {
-                        // RAW / MOV 不能走 JPG 处理流水线，直接原文件写进对应媒体库
-                        saveLockedBinary(ctx, file, bytes)
+                    val saved = if (file.isVideo) {
+                        // 视频按「原视频 / 仅缩略图」处理；原片走流式下载，不读进内存。
+                        saveLockedVideo(ctx, file)
                     } else {
-                        ByteArrayInputStream(bytes).use { input ->
-                            ImageAutoProcessor.processIncomingCameraPhoto(
-                                context = ctx,
-                                imageStream = input,
-                                currentLut = null,
-                                intensity = 1.0f,
-                                autoApplyLut = false,
-                                autoApplyBorder = false,
-                                saveMode = SaveMode.ORIGINAL_ONLY,
-                                borderState = null,
-                                currentXmp = null,
-                                sourceFileName = file.fileName,
-                                originalRelativePath = downloadRelativePath(
-                                    com.lutcamera.lutcamerapro.ui.douk.DoukPrefs.lockedDir,
-                                    "Originals"
-                                ),
-                                originalMaxLongEdge = if (
-                                    com.lutcamera.lutcamerapro.ui.douk.DoukPrefs.lockedSize == "仅缩略图"
-                                ) 1080 else null,
-                                onOriginalSaved = { stampMetaAfterSave(it) },
-                                onProcessingError = { failure = it }
-                            )
+                        val bytes = ptpClient.downloadCameraPhoto(file.handle)
+                        if (bytes == null || bytes.isEmpty()) {
+                            addLogInner("保护文件下载失败：${file.fileName}")
+                            return@forEachIndexed
+                        }
+                        if (file.isRaw) {
+                            // RAW 不能走 JPG 处理流水线，直接原文件写进对应媒体库
+                            saveLockedBinary(ctx, file, bytes)
+                        } else {
+                            ByteArrayInputStream(bytes).use { input ->
+                                ImageAutoProcessor.processIncomingCameraPhoto(
+                                    context = ctx,
+                                    imageStream = input,
+                                    currentLut = null,
+                                    intensity = 1.0f,
+                                    autoApplyLut = false,
+                                    autoApplyBorder = false,
+                                    saveMode = SaveMode.ORIGINAL_ONLY,
+                                    borderState = null,
+                                    currentXmp = null,
+                                    sourceFileName = file.fileName,
+                                    originalRelativePath = downloadRelativePath(
+                                        com.lutcamera.lutcamerapro.ui.douk.DoukPrefs.lockedDir,
+                                        "Originals"
+                                    ),
+                                    originalMaxLongEdge = if (
+                                        com.lutcamera.lutcamerapro.ui.douk.DoukPrefs.lockedSize == "仅缩略图"
+                                    ) 1080 else null,
+                                    onOriginalSaved = { stampMetaAfterSave(it) },
+                                    onProcessingError = { failure = it }
+                                )
+                            }
                         }
                     }
                     if (!saved) {
-                        addLogInner("锁定照片保存失败：${file.fileName}（${failure ?: "未知原因"}）")
+                        addLogInner("保护文件保存失败：${file.fileName}（${failure ?: "未知原因"}）")
                         return@forEachIndexed
                     }
                     importedLockedHandles.add(file.handle)
@@ -2414,14 +2715,14 @@ class NikonViewModel : ViewModel() {
                     }
                 }
                 withContext(Dispatchers.Main) {
-                    lockedImportStatus = "锁定照片导入完成：$success/${locked.size} 张"
+                    lockedImportStatus = "保护文件导入完成：$success/${locked.size} 张"
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 withContext(Dispatchers.Main) {
-                    lockedImportStatus = "导入锁定照片失败：${e.message ?: "请重新连接后重试"}"
-                    addLogInner("锁定照片导入异常：${e.message}")
+                    lockedImportStatus = "导入保护文件失败：${e.message ?: "请重新连接后重试"}"
+                    addLogInner("保护文件导入异常：${e.message}")
                 }
             } finally {
                 withContext(NonCancellable + Dispatchers.Main) {
@@ -2432,9 +2733,110 @@ class NikonViewModel : ViewModel() {
         }
     }
 
-    /** 自动回传的 RAW 原样写入「设置-自动下载」选定的目录，不参与 JPG 成片流程。 */
-    private fun saveAutoRaw(fileName: String, bytes: ByteArray): Boolean {
+    /** 自动回传视频：按「视频格式 / 视频大小 / 保存位置」落盘，原片走流式下载。 */
+    private suspend fun saveAutoVideo(fileName: String, handle: Int): Boolean {
         val ctx = appContext ?: return false
+        val ext = fileName.substringAfterLast('.', "").lowercase()
+        val format = com.lutcamera.lutcamerapro.ui.douk.DoukPrefs.downloadVideoFormat
+        if (format == "不下载") {
+            addLogInner("自动下载设置不收视频，跳过：$fileName")
+            return false
+        }
+        if (format == "MOV" && ext != "mov") {
+            addLogInner("视频格式设置为 MOV，跳过 $fileName")
+            return false
+        }
+        if (format == "MP4" && ext != "mp4") {
+            addLogInner("视频格式设置为 MP4，跳过 $fileName")
+            return false
+        }
+        val dir = com.lutcamera.lutcamerapro.ui.douk.DoukPrefs.downloadDir
+        if (com.lutcamera.lutcamerapro.ui.douk.DoukPrefs.downloadVideoSize == "仅缩略图") {
+            withContext(Dispatchers.Main) { autoTransferStatus = "正在取视频缩略图：$fileName" }
+            val thumb = ptpClient.readBigThumbnail(handle) ?: ptpClient.readThumbnail(handle)
+            if (thumb == null || thumb.isEmpty()) {
+                addLogInner("视频缩略图读取失败：$fileName")
+                return false
+            }
+            val thumbName = fileName.substringBeforeLast('.', fileName) + ".jpg"
+            val saved = saveImageBytesToMedia(ctx, thumbName, thumb, downloadRelativePath(dir, "Videos"))
+            if (saved) {
+                addLogInner("视频缩略图已自动保存：$thumbName")
+                autoTransferStatus = "视频缩略图已保存：$thumbName"
+                galleryRefreshTick()
+            }
+            return saved
+        }
+        val relative = downloadRelativePath(dir, "Videos")
+        val mime = if (ext == "mp4") "video/mp4" else "video/quicktime"
+        val collection = android.provider.MediaStore.Video.Media.getContentUri(
+            android.provider.MediaStore.VOLUME_EXTERNAL_PRIMARY
+        )
+        val values = android.content.ContentValues().apply {
+            put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME, fileName)
+            put(android.provider.MediaStore.MediaColumns.MIME_TYPE, mime)
+            put(android.provider.MediaStore.MediaColumns.RELATIVE_PATH, relative)
+            put(android.provider.MediaStore.MediaColumns.IS_PENDING, 1)
+        }
+        val uri = ctx.contentResolver.insert(collection, values) ?: return false
+        withContext(Dispatchers.Main) { autoTransferStatus = "正在接收视频：$fileName" }
+        val ok = runCatching {
+            ctx.contentResolver.openOutputStream(uri)?.use { out ->
+                ptpClient.downloadCameraPhotoToFile(handle, out)
+            } ?: false
+        }.getOrDefault(false)
+        return if (ok) {
+            ctx.contentResolver.update(uri, android.content.ContentValues().apply {
+                put(android.provider.MediaStore.MediaColumns.IS_PENDING, 0)
+            }, null, null)
+            addLogInner("视频已自动保存：$fileName")
+            withContext(Dispatchers.Main) { autoTransferStatus = "视频已自动保存：$fileName" }
+            galleryRefreshTick()
+            true
+        } else {
+            runCatching { ctx.contentResolver.delete(uri, null, null) }
+            addLogInner("视频自动保存失败：$fileName")
+            false
+        }
+    }
+
+    private fun saveImageBytesToMedia(
+        context: Context,
+        fileName: String,
+        bytes: ByteArray,
+        relativePath: String
+    ): Boolean {
+        val collection = android.provider.MediaStore.Images.Media.getContentUri(
+            android.provider.MediaStore.VOLUME_EXTERNAL_PRIMARY
+        )
+        val values = android.content.ContentValues().apply {
+            put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME, fileName)
+            put(android.provider.MediaStore.MediaColumns.MIME_TYPE, "image/jpeg")
+            put(android.provider.MediaStore.MediaColumns.RELATIVE_PATH, relativePath)
+            put(android.provider.MediaStore.MediaColumns.IS_PENDING, 1)
+        }
+        val uri = context.contentResolver.insert(collection, values) ?: return false
+        return try {
+            context.contentResolver.openOutputStream(uri)?.use { output ->
+                output.write(bytes)
+                output.flush()
+            } ?: throw java.io.IOException("无法写入 $fileName")
+            context.contentResolver.update(uri, android.content.ContentValues().apply {
+                put(android.provider.MediaStore.MediaColumns.IS_PENDING, 0)
+            }, null, null)
+            true
+        } catch (_: Exception) {
+            runCatching { context.contentResolver.delete(uri, null, null) }
+            false
+        }
+    }
+
+    private suspend fun galleryRefreshTick() {
+        withContext(Dispatchers.Main) { photosSaved++ }
+    }
+
+    /** 自动回传的 RAW 原样写入「设置-自动下载」选定的目录，不参与 JPG 成片流程。 */
+    private fun saveAutoRaw(fileName: String, bytes: ByteArray): Boolean {        val ctx = appContext ?: return false
         val extension = fileName.substringAfterLast('.', "").lowercase()
         val mime = when (extension) {
             "nef", "nrw" -> "image/x-nikon-nef"
@@ -2469,6 +2871,46 @@ class NikonViewModel : ViewModel() {
         } catch (e: Exception) {
             runCatching { ctx.contentResolver.delete(uri, null, null) }
             addLogInner("RAW 自动保存失败：$fileName（${e.message}）")
+            false
+        }
+    }
+
+    /** 「保护文件」里的视频：原片流式落盘，选「仅缩略图」时只存一张封面 JPG。 */
+    private suspend fun saveLockedVideo(context: Context, file: CameraStorageFile): Boolean {
+        val dir = com.lutcamera.lutcamerapro.ui.douk.DoukPrefs.lockedDir
+        val relative = downloadRelativePath(dir, "Videos")
+        if (com.lutcamera.lutcamerapro.ui.douk.DoukPrefs.lockedVideoSize == "仅缩略图") {
+            val thumb = ptpClient.readBigThumbnail(file.handle) ?: ptpClient.readThumbnail(file.handle)
+            if (thumb == null || thumb.isEmpty()) {
+                addLogInner("保护视频缩略图读取失败：${file.fileName}")
+                return false
+            }
+            val name = file.fileName.substringBeforeLast('.', file.fileName) + ".jpg"
+            return saveImageBytesToMedia(context, name, thumb, relative)
+        }
+        val mime = if (file.extension == "mp4") "video/mp4" else "video/quicktime"
+        val collection = android.provider.MediaStore.Video.Media.getContentUri(
+            android.provider.MediaStore.VOLUME_EXTERNAL_PRIMARY
+        )
+        val values = android.content.ContentValues().apply {
+            put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME, file.fileName)
+            put(android.provider.MediaStore.MediaColumns.MIME_TYPE, mime)
+            put(android.provider.MediaStore.MediaColumns.RELATIVE_PATH, relative)
+            put(android.provider.MediaStore.MediaColumns.IS_PENDING, 1)
+        }
+        val uri = context.contentResolver.insert(collection, values) ?: return false
+        val ok = runCatching {
+            context.contentResolver.openOutputStream(uri)?.use { out ->
+                ptpClient.downloadCameraPhotoToFile(file.handle, out)
+            } ?: false
+        }.getOrDefault(false)
+        return if (ok) {
+            context.contentResolver.update(uri, android.content.ContentValues().apply {
+                put(android.provider.MediaStore.MediaColumns.IS_PENDING, 0)
+            }, null, null)
+            true
+        } else {
+            runCatching { context.contentResolver.delete(uri, null, null) }
             false
         }
     }
@@ -2518,7 +2960,7 @@ class NikonViewModel : ViewModel() {
             true
         } catch (e: Exception) {
             runCatching { context.contentResolver.delete(uri, null, null) }
-            addLogInner("锁定文件写入失败：${file.fileName}（${e.message}）")
+            addLogInner("保护文件写入失败：${file.fileName}（${e.message}）")
             false
         }
     }
@@ -3056,7 +3498,15 @@ class NikonViewModel : ViewModel() {
             ?: rawValueOrNull(0x500A)?.let { focusModeLabelOf(it) }
         val wbRaw = wbDesc?.currentRaw ?: rawValueOrNull(0x5005)
         val modeRaw = modeDesc?.currentRaw ?: rawValueOrNull(0x500E)
-        val driveRaw = driveDesc?.currentRaw ?: rawValueOrNull(0x5013)
+        var driveRaw = driveDesc?.currentRaw ?: rawValueOrNull(0x5013)
+        // Z9 的 0x5013 在「快速释放」档位只报 33024，实际模式在 0xD0F6。
+        if (driveRaw == 33024L && cameraModel.replace(" ", "").contains("Z9", ignoreCase = true)) {
+            val quick = rawValueOrNull(0xD0F6)
+            if (quick != null) {
+                addLogInner("Z9 快速释放档位：0x5013=33024，实际 0xD0F6=$quick")
+                driveRaw = quick
+            }
+        }
         val burstRaw = burstDesc?.currentRaw ?: rawValueOrNull(0x5018)
         val afAreaRaw = (afAreaDesc ?: afAreaFallbackDesc)?.currentRaw ?: rawValueOrNull(0x501C) ?: rawValueOrNull(0xD05D)
         val subjectRaw = subjectDesc?.currentRaw ?: rawValueOrNull(0x1D005)
@@ -3192,12 +3642,12 @@ class NikonViewModel : ViewModel() {
     }
 
     private suspend fun descOrNull(prop: Int): NikonPtpClient.PropDesc? {
-        val first = runCatching { ptpClient.fetchPropDesc(prop.toShort()) }
+        val first = runCatching { ptpClient.fetchPropDesc(prop) }
         first.getOrNull()?.let { return it }
         // 超时就不重试了：机身正忙，每条 8 秒再等一轮只会让整场会话都在读属性
         if (first.exceptionOrNull()?.isTimeoutError() == true) return null
         kotlinx.coroutines.delay(220)
-        return runCatching { ptpClient.fetchPropDesc(prop.toShort()) }.getOrNull()
+        return runCatching { ptpClient.fetchPropDesc(prop) }.getOrNull()
     }
 
     /**
@@ -3505,13 +3955,13 @@ class NikonViewModel : ViewModel() {
         extraProps[key] = current.copy(value = option.label)
         if (!isConnected) return
         viewModelScope.launch(Dispatchers.IO) {
-            var ok = ptpClient.setPropRawValue(prop.toShort(), option.dataType, option.raw)
+            var ok = ptpClient.setPropRawValue(prop, option.dataType, option.raw)
             // 视频光圈选「自动」：0xD1A9 收 0 表示自动，部分机身只接受 UINT16，
             // 还有的机身要先让曝光模式进 P/A 才认；这里按顺序退让，尽量让按钮点得动。
             if (!ok && key == "movieAperture" && option.raw == 0L) {
-                ok = ptpClient.setPropRawValue(prop.toShort(), 0x0004, 0L)
-                if (!ok) ok = ptpClient.setPropRawValue(prop.toShort(), option.dataType, 0xFFFFL)
-                if (!ok) ok = ptpClient.setPropRawValue(prop.toShort(), 0x0004, 0xFFFFL)
+                ok = ptpClient.setPropRawValue(prop, 0x0004, 0L)
+                if (!ok) ok = ptpClient.setPropRawValue(prop, option.dataType, 0xFFFFL)
+                if (!ok) ok = ptpClient.setPropRawValue(prop, 0x0004, 0xFFFFL)
             }
             // 视频 ISO 选「自动」：Z50II 对 0xD1AA=0xFFFF 常回 Device Busy(0x201C)。
             // 依次退回「视频 ISO 自动控制 0xD0AD=开」和「0x500F=0xFFFF」，三级都试，
@@ -3525,7 +3975,7 @@ class NikonViewModel : ViewModel() {
                 if (!ok) ok = ptpClient.setPropRawValue(0x500F.toShort(), option.dataType, 0xFFFFL)
                 // 少数机身 0x500F 的描述写 UINT32，实际只收 16 位；再补一次 UINT16。
                 if (!ok) ok = ptpClient.setPropRawValue(0x500F.toShort(), 0x0004, 0xFFFFL)
-                if (!ok) ok = ptpClient.setPropRawValue(prop.toShort(), 0x0004, 0xFFFFL)
+                if (!ok) ok = ptpClient.setPropRawValue(prop, 0x0004, 0xFFFFL)
                 if (ok) addLogInner("$key 自动档：机身走的是回退路径")
             }
             withContext(Dispatchers.Main) {
@@ -3545,7 +3995,7 @@ class NikonViewModel : ViewModel() {
 
     /** 没有描述时直接读值（UINT16 优先，读不到再试 UINT32） */
     private suspend fun rawValueOrNull(prop: Int): Long? {
-        val u16Attempt = runCatching { ptpClient.getPropRawValue(prop.toShort(), 0x0004) }
+        val u16Attempt = runCatching { ptpClient.getPropRawValue(prop, 0x0004) }
         val u16 = u16Attempt.getOrNull()
         if (u16 != null) {
             com.lutcamera.lutcamerapro.log.DoukLog.i("Prop", "VALUE_FALLBACK", "prop" to "0x%04X".format(prop), "raw" to u16)
@@ -3553,7 +4003,7 @@ class NikonViewModel : ViewModel() {
         }
         // 机身忙时不换 UINT32 再读一遍：那是又一条 8 秒事务，堵的是同一根通道
         if (u16Attempt.exceptionOrNull()?.isTimeoutError() == true) return null
-        val u32 = runCatching { ptpClient.getPropRawValue(prop.toShort(), 0x0006) }.getOrNull()
+        val u32 = runCatching { ptpClient.getPropRawValue(prop, 0x0006) }.getOrNull()
         if (u32 != null) com.lutcamera.lutcamerapro.log.DoukLog.i("Prop", "VALUE_FALLBACK32", "prop" to "0x%04X".format(prop), "raw" to u32)
         return u32
     }
@@ -3676,7 +4126,7 @@ class NikonViewModel : ViewModel() {
         setLabel(option.label)
         if (!isConnected) return
         viewModelScope.launch(Dispatchers.IO) {
-            val id = propId.toShort()
+            val id = propId
             val ok = ptpClient.setPropRawValue(id, option.dataType, option.raw)
             val actual = runCatching { descOrNull(propId)?.currentRaw }.getOrNull()
                 ?: runCatching { ptpClient.getPropRawValue(id, option.dataType) }.getOrNull()
@@ -4054,6 +4504,7 @@ private fun downloadRelativePath(dir: String, sub: String): String {
     }
     return if (sub.isBlank()) root else "$root/$sub"
 }
+
 
 
 

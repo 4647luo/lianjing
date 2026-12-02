@@ -74,7 +74,7 @@ import androidx.navigation.compose.rememberNavController
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import com.lutcamera.lutcamerapro.network.nikon.ble.DoukBleKeepAliveService
-import com.lutcamera.lutcamerapro.network.nikon.ble.NikonBleGpsClient
+import com.lutcamera.lutcamerapro.network.nikon.ble.BleGpsClient
 import com.lutcamera.lutcamerapro.network.nikon.ble.NikonBleRemoteClient
 import com.lutcamera.lutcamerapro.ui.screens.connect.nikon.NikonViewModel
 
@@ -83,16 +83,9 @@ private data class DoukTab(val label: String, val route: String, val icon: Image
 @Composable
 fun DoukRoot() {
     val context = LocalContext.current
-    // 手势导航时我们在 MainActivity 里隐藏了系统导航条（避开 ROM 强制的浅色底），
-    // 这里补一条和系统手势提示线同形的小胶囊，视觉上仍然有“返回桌面”的提示。
-    val gestureNavigation = remember {
-        runCatching {
-            android.provider.Settings.Secure.getInt(context.contentResolver, "navigation_mode", 0) == 2
-        }.getOrDefault(false)
-    }
     val vm = remember { NikonViewModel() }
     val usb = remember { DoukUsbConnector(context.applicationContext) }
-    val ble = remember { NikonBleGpsClient(context.applicationContext) }
+    val ble = remember { BleGpsClient(context.applicationContext) }
     val bleRemote = remember { NikonBleRemoteClient(context.applicationContext) }
     val state = remember(vm, usb, ble, bleRemote) { DoukState(vm, usb, ble, bleRemote) }
 
@@ -129,7 +122,7 @@ fun DoukRoot() {
     val bleRemotePhase by bleRemote.phase.collectAsStateWithLifecycle()
     LaunchedEffect(blePhase, bleRemotePhase, state.isConnected) {
         val activeLinks = buildList {
-            if (blePhase == NikonBleGpsClient.Phase.READY) add("蓝牙 GPS")
+            if (blePhase == BleGpsClient.Phase.READY) add("蓝牙 GPS")
             if (bleRemotePhase == NikonBleRemoteClient.Phase.READY) add("蓝牙遥控")
             if (state.isConnected) add("Wi‑Fi / USB 相机")
         }
@@ -414,12 +407,15 @@ fun DoukRoot() {
                 androidx.compose.material3.AlertDialog(
                     onDismissRequest = { state.dismissLockedImport() },
                     title = {
-                        Text(if (onlyNew) "导入连接后新增的锁定照片？" else "导入相机里所有锁定照片？")
+                        Text(
+                            if (onlyNew) "导入连接后新增的 ${state.lockedPromptCount} 个保护文件？"
+                            else "导入相机里 ${state.lockedPromptCount} 个保护文件？"
+                        )
                     },
                     text = {
                         Text(
-                            if (onlyNew) "只导入本次连接相机之后新拍/新锁定的文件，已经锁定过的旧文件不会重复导入。"
-                            else "导入相机里所有标了保护/锁定的文件，逐张保存到应用图库，耗时取决于数量。"
+                            if (onlyNew) "只导入本次连接相机之后新拍、并且已在机身上设为保护的文件；旧文件不会重复导入。"
+                            else "把相机里已设为保护的文件逐张保存到手机，图片大小、格式、视频与保存位置都按「保护文件」里的设置。"
                         )
                     },
                     confirmButton = {
@@ -434,21 +430,60 @@ fun DoukRoot() {
                     }
                 )
             }
-            if (gestureNavigation) {
-                Box(
-                    modifier = Modifier
-                        .align(Alignment.BottomCenter)
-                        .padding(bottom = 6.dp)
-                        .width(108.dp)
-                        .height(3.dp)
-                        .background(
-                            if (DoukColors.isDark) Color.White.copy(alpha = 0.62f)
-                            else Color.Black.copy(alpha = 0.32f),
-                            RoundedCornerShape(percent = 50)
-                        )
+            // 导入时手动选择地点：只在「导入时选择地点」打开、且照片本身没有 GPS 时出现。
+            state.vm.manualGpsPrompt?.let { initial ->
+                var latText by remember(initial) {
+                    mutableStateOf(String.format(java.util.Locale.US, "%.6f", initial.first))
+                }
+                var lonText by remember(initial) {
+                    mutableStateOf(String.format(java.util.Locale.US, "%.6f", initial.second))
+                }
+                val lat = latText.trim().toDoubleOrNull()
+                val lon = lonText.trim().toDoubleOrNull()
+                val valid = lat != null && lon != null &&
+                    lat in -90.0..90.0 && lon in -180.0..180.0
+                androidx.compose.material3.AlertDialog(
+                    onDismissRequest = { state.vm.dismissManualGps() },
+                    title = { Text("这批照片写入哪个地点？") },
+                    text = {
+                        Column {
+                            Text(
+                                "本次有 ${state.vm.manualGpsCount} 张照片没有定位。默认填入手机当前定位，也可以改成你要的地点坐标。",
+                                fontSize = 13.sp,
+                                lineHeight = 19.sp,
+                                color = DoukColors.textSecondary
+                            )
+                            Spacer(Modifier.height(12.dp))
+                            androidx.compose.material3.OutlinedTextField(
+                                value = latText,
+                                onValueChange = { latText = it },
+                                label = { Text("纬度") },
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            Spacer(Modifier.height(8.dp))
+                            androidx.compose.material3.OutlinedTextField(
+                                value = lonText,
+                                onValueChange = { lonText = it },
+                                label = { Text("经度") },
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        }
+                    },
+                    confirmButton = {
+                        androidx.compose.material3.TextButton(
+                            enabled = valid,
+                            onClick = { state.vm.confirmManualGps(lat!!, lon!!) }
+                        ) { Text("写入这批照片", color = DoukColors.accent) }
+                    },
+                    dismissButton = {
+                        androidx.compose.material3.TextButton(
+                            onClick = { state.vm.dismissManualGps() }
+                        ) { Text("这次不写", color = DoukColors.textSecondary) }
+                    }
                 )
             }
-            // 编辑器窗口整体下移了导航栏高度，顶部 100px 会露出下面页面。
             // 编辑器打开时把 base 整屏铺成编辑器画布色，顶部的状态栏/空隙
             // 就和编辑器标题栏无缝接上，不再透出图库日期。
             if (EditorChrome.open) {
@@ -606,6 +641,7 @@ private fun DoukBottomBar(
         }
     }
 }
+
 
 
 

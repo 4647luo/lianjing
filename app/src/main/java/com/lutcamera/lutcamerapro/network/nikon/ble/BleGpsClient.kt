@@ -56,7 +56,7 @@ import kotlin.math.roundToInt
  * 协议来源见 [NikonBleProtocol] 的注释；本实现为独立重写。
  */
 @SuppressLint("MissingPermission")
-class NikonBleGpsClient(private val context: Context) {
+class BleGpsClient(private val context: Context) {
 
     enum class Phase(val label: String) {
         IDLE("未启动"),
@@ -77,6 +77,11 @@ class NikonBleGpsClient(private val context: Context) {
     )
 
     private val prefs = context.getSharedPreferences("douk_nikon_ble", Context.MODE_PRIVATE)
+    /**
+     * Z8 的蓝牙广播名在部分固件里是 `Z8` 或 `Z_8`，不是常见的 `Z 8`；
+     * 旧匹配只认「Z + 空格」和「Z + 数字」，会漏掉这类机身，导致扫描 12 秒后报没搜到。
+     */
+    private val nikonModelName = Regex("(?i)(?:^|\\s)Z[_ -]?(?:\\d|F)")
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val handshake = NikonHandshake()
 
@@ -176,7 +181,7 @@ class NikonBleGpsClient(private val context: Context) {
     private val _lastPushUtc = MutableStateFlow(prefs.getString("last_push_utc", "") ?: "")
     val lastPushUtc = _lastPushUtc.asStateFlow()
 
-    /** 推送间隔（分钟），可选 1/2/3/5/10/20/30/60 */
+    /** 推送间隔（分钟），可选 1/2/3/5/10/30/60 */
     private val _intervalMinutes = MutableStateFlow(prefs.getInt("interval_min", 5).takeIf { it > 0 } ?: 5)
     val intervalMinutes = _intervalMinutes.asStateFlow()
 
@@ -249,6 +254,14 @@ class NikonBleGpsClient(private val context: Context) {
     private var timeKeepAliveJob: Job? = null
     private var lastTimeWriteAt = 0L
     private var lastGeoWriteAt = 0L
+    /** 上一次真正写给相机的定位；和当前 fix 比对，位移 ≥30 米才立即写 GEO。 */
+    private var lastGeoSentLocation: Location? = null
+    /** 相机主动 LocationRequest 之外，亮屏/熄屏切换时重配定位请求。 */
+    private var screenReceiver: BroadcastReceiver? = null
+    private val geoMoveThresholdMeters = 30f
+    private val geoLoopTickMs = 30_000L
+    /** 相机通过 2008 主动请求定位的节流时间，避免连续状态广播触发重复写 GEO。 */
+    private var lastAutoLocationRequestAt = 0L
     private var readyAt = 0L
     private var gattWriteBusy = false
     private var gattWriteStartedAt = 0L
@@ -271,6 +284,7 @@ class NikonBleGpsClient(private val context: Context) {
     private var remoteLon = 0.0
     private var elevationJob: Job? = null
     private var lastElevationAttemptAt = 0L
+    private var altitudeWaitFixAt = 0L
     /** 气压计：网络定位拿不到海拔时用它兜底，海平面气压由 GPS 海拔标定 */
     private var barometer: Sensor? = null
     private var baroListener: SensorEventListener? = null
@@ -315,8 +329,8 @@ class NikonBleGpsClient(private val context: Context) {
     fun pushLocationNow(): Boolean = pushLocationNowInternal(manual = true)
 
     /**
-     * 智能设备模式下的显式 GPS 推送。尼康没有 PTP GPS 写入口，实际仍走蓝牙 GEO；
-     * 这里只允许用户在 Wi‑Fi 会话中主动触发一次扫描，后台不会常驻扫描。
+     * 智能设备模式下的显式 GPS 推送。蓝牙可用时走蓝牙 GEO；
+     * Wi‑Fi 会话另有 PTP 调度器，这里只允许用户主动触发一次蓝牙扫描，后台不会常驻扫描。
      */
     fun pushLocationNowForSmartDevice(): Boolean {
         allowScanDuringWifi = true
@@ -349,7 +363,7 @@ class NikonBleGpsClient(private val context: Context) {
             return false
         }
         val now = System.currentTimeMillis()
-        // HarmoNiLink 实测：相机在 READY 瞬间 GPS 会话还没唤醒，0x2007 会直接被 0x80 拒掉。
+        // 实测：相机在 READY 瞬间 GPS 会话还没唤醒，0x2007 会直接被 0x80 拒掉。
         // 等 TIME 心跳把会话拉起来 2.5 秒后再写 GEO。
         if (readyAt != 0L && now - readyAt < 2500L) {
             pendingPush = true
@@ -378,9 +392,38 @@ class NikonBleGpsClient(private val context: Context) {
             log("GEO 刚写过一包（${now - lastGeoWriteAt}ms），跳过重复包避免 GATT 写槽冲突")
             return false
         }
+        // 网络定位通常不带海拔，第一次推送往往比在线高程查询先到；先等 1~3 秒补上再发，
+        // 避免相机收到 alt=0 的首包后一直记成无海拔。
+        if (resolveAltitude(location) == null &&
+            DoukPrefs.onlineElevationEnabled &&
+            altitudeWaitFixAt != location.time
+        ) {
+            altitudeWaitFixAt = location.time
+            prefetchElevation(location)
+            pendingPush = true
+            _statusDetail.value = "正在补海拔，拿到高度后自动推送…"
+            log("首包缺海拔：已启动在线高程查询，最多等 3 秒后重推")
+            scope.launch {
+                var waited = 0L
+                while (waited < 3000L) {
+                    delay(500L)
+                    waited += 500L
+                    if (resolveAltitude(location) != null) break
+                }
+                if (_phase.value == Phase.READY && pendingPush) {
+                    pendingPush = false
+                    pushLocationNowInternal(manual = false)
+                }
+            }
+            return true
+        }
         val payload = buildGeoPayload(location)
-        lastGeoWriteAt = now
+        DoukBleKeepAliveService.holdBriefWakeLock(context, 90_000L, "BLE GPS 推送")
         val geoOk = writeCharacteristic(NikonBleUuids.GEO, payload)
+        if (geoOk) {
+            lastGeoWriteAt = now
+            lastGeoSentLocation = location
+        }
         if (geoOk) _statusDetail.value = "定位已发出，等待相机确认…"
         log(if (geoOk) "手动推送：请求已发出，等相机回执" else "定位推送失败（GATT 写槽忙或通道未就绪）")
         return geoOk
@@ -440,13 +483,14 @@ class NikonBleGpsClient(private val context: Context) {
 
     /**
      * 组装 41 字节 GEO 载荷。卫星数 Android 的 Location 不一定给（常为 0），
-     * 而相机对「卫星数=0」的包会直接拒收（nsg 参考实现固定填 4），这里同样兜底成 4。
+     * 而相机对「卫星数=0」的包会直接拒收（实测参考实现固定填 4），这里同样兜底成 4。
      */
     private fun buildGeoPayload(location: Location): ByteArray {
         val measured = location.extras?.getInt("satellites", 0) ?: 0
         val satellites = if (measured in 1..99) measured else 4
         val resolved = resolveAltitude(location)
         val altitude = resolved?.first?.roundToInt() ?: 0
+        if (resolved != null) _lastFixAltitude.value = resolved.first
         _lastPayloadSatellites.value = satellites
         _lastPayloadAltitude.value = altitude
         _lastAltitudeSource.value = resolved?.second ?: "无"
@@ -527,6 +571,13 @@ class NikonBleGpsClient(private val context: Context) {
             remoteAltitude = altitude
             remoteLat = lat
             remoteLon = lon
+            // 顶部「海拔」原先只跟原始 fix 走，网络定位没高度就一直显示「—」；
+            // 查到地面高程后同步刷新，让用户在推送前后都能看到实际采用的高度。
+            lastLocation?.let { last ->
+                val d = FloatArray(1)
+                Location.distanceBetween(lat, lon, last.latitude, last.longitude, d)
+                if (d[0] <= 1500f) _lastFixAltitude.value = altitude
+            }
             log("在线高程：${altitude.roundToInt()} m（$lat, $lon），用于补海拔")
         }
     }
@@ -702,7 +753,7 @@ class NikonBleGpsClient(private val context: Context) {
         val nameLooksNikon = name.contains("Z ", true) ||
             name.startsWith("NIKON", true) ||
             name.contains("Nikon", true) ||
-            name.contains("Z\\d".toRegex())
+            nikonModelName.containsMatchIn(name)
         if (!hasNikonService && !nameLooksNikon) return
         val advertised = extractNikonDeviceId(result)
         log("扫到 $name / ${device.address} service=${hasNikonService} devId=${advertised ?: "-"}")
@@ -997,6 +1048,7 @@ class NikonBleGpsClient(private val context: Context) {
         gattWriteStartedAt = 0L
         lastTimeWriteAt = 0L
         lastGeoWriteAt = 0L
+        lastGeoSentLocation = null
         readyAt = 0L
         // 不要在这里清 geoRecovering / geoRejectAttempts：重连回来的第一次推送如果又被
         // 128 拒收，必须靠这两个计数收口，否则会无限断开重连。
@@ -1014,7 +1066,7 @@ class NikonBleGpsClient(private val context: Context) {
         override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
             // closeGatt / 重新连接后，旧 GATT 的回调可能晚几秒才到。
             // 不拦住它就会把已经 READY 的新连接改回 ERROR，界面看起来反复横跳。
-            if (gatt !== this@NikonBleGpsClient.gatt) {
+            if (gatt !== this@BleGpsClient.gatt) {
                 log("忽略旧 GATT 连接回调 status=$status newState=$newState")
                 return
             }
@@ -1049,14 +1101,14 @@ class NikonBleGpsClient(private val context: Context) {
         }
 
         override fun onReadRemoteRssi(gatt: BluetoothGatt, rssi: Int, status: Int) {
-            if (gatt !== this@NikonBleGpsClient.gatt) return
+            if (gatt !== this@BleGpsClient.gatt) return
             if (status == BluetoothGatt.GATT_SUCCESS && rssi in -127..0) {
                 _connectedCameraRssi.value = rssi
             }
         }
 
         override fun onMtuChanged(gatt: BluetoothGatt, mtu: Int, status: Int) {
-            if (gatt !== this@NikonBleGpsClient.gatt) return
+            if (gatt !== this@BleGpsClient.gatt) return
             log("MTU=$mtu status=$status")
             // onMtuChanged 在部分 ROM 上会重复回调；重复 discoverServices 会让
             // onServicesDiscovered 走两遍、订阅两遍，握手时序直接乱掉。
@@ -1073,7 +1125,7 @@ class NikonBleGpsClient(private val context: Context) {
         }
 
         override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
-            if (gatt !== this@NikonBleGpsClient.gatt) return
+            if (gatt !== this@BleGpsClient.gatt) return
             if (servicesPrepared) {
                 log("重复的服务发现回调，已忽略（避免二次订阅/二次握手）")
                 return
@@ -1104,7 +1156,7 @@ class NikonBleGpsClient(private val context: Context) {
         }
 
         override fun onDescriptorWrite(gatt: BluetoothGatt, descriptor: BluetoothGattDescriptor, status: Int) {
-            if (gatt !== this@NikonBleGpsClient.gatt) return
+            if (gatt !== this@BleGpsClient.gatt) return
             if (status != BluetoothGatt.GATT_SUCCESS) {
                 fail("订阅描述符写入失败 status=$status")
                 return
@@ -1129,18 +1181,18 @@ class NikonBleGpsClient(private val context: Context) {
         }
 
         override fun onCharacteristicChanged(gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic, value: ByteArray) {
-            if (gatt !== this@NikonBleGpsClient.gatt) return
+            if (gatt !== this@BleGpsClient.gatt) return
             handleCharacteristic(characteristic.uuid, value)
         }
 
         @Suppress("DEPRECATION")
         override fun onCharacteristicChanged(gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic) {
-            if (gatt !== this@NikonBleGpsClient.gatt) return
+            if (gatt !== this@BleGpsClient.gatt) return
             handleCharacteristic(characteristic.uuid, characteristic.value ?: ByteArray(0))
         }
 
         override fun onCharacteristicWrite(gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic, status: Int) {
-            if (gatt !== this@NikonBleGpsClient.gatt) return
+            if (gatt !== this@BleGpsClient.gatt) return
             gattWriteBusy = false
             if (status != BluetoothGatt.GATT_SUCCESS) {
                 log("写入 ${shortUuid(characteristic.uuid)} 失败 status=$status")
@@ -1277,7 +1329,7 @@ class NikonBleGpsClient(private val context: Context) {
                 }
                 val stage3 = handshake.buildStage3(current, message)
                 if (stage3 == null) {
-                    fail("握手校验失败：8 组盐都不匹配（相机可能已与 SnapBridge 绑定了别的身份）")
+                    fail("握手校验失败：8 组盐都不匹配（相机可能已与其它设备绑定了别的身份）")
                     return
                 }
                 writeCharacteristic(NikonBleUuids.PAIR, stage3.encode())
@@ -1302,6 +1354,24 @@ class NikonBleGpsClient(private val context: Context) {
 
     private fun handleNot1(value: ByteArray) {
         log("NOT1：${value.joinToString(" ") { "%02x".format(it) }}")
+        // 三字节控制点请求：时间 / 定位 / 连接。相机主动要定位时，第二字节是 1 或 2。
+        // 两字节的握手回执（01 00）不会命中，避免把配对确认当成定位请求。
+        val request = NikonLssControlPointCodec.decode(value)
+        if (request != null && request.wantsLocation) {
+            val now = System.currentTimeMillis()
+            if (now - lastAutoLocationRequestAt >= 15_000L) {
+                lastAutoLocationRequestAt = now
+                log(
+                    "相机请求定位：time=${request.timeRequest} location=${request.locationRequest} " +
+                        "connection=${request.connectionRequest} gps=${request.wantsGpsLocation}"
+                )
+                if (_phase.value == Phase.READY) {
+                    pushLocationNowInternal(manual = false)
+                } else {
+                    pendingPush = true
+                }
+            }
+        }
         val ok = value.size >= 2 && value[0] == 0x01.toByte() && value[1] == 0x00.toByte()
         if (ok) {
             when (step) {
@@ -1640,6 +1710,8 @@ class NikonBleGpsClient(private val context: Context) {
                 .apply()
         }
         log("就绪：可以开始推送 GPS")
+        // 握手 / 状态注入刚完成，相机侧还在切换会话；只拿 120 秒短锁，不长期续期。
+        DoukBleKeepAliveService.holdBriefWakeLock(context, 120_000L, "BLE 握手")
         // 握手/状态注入已完成，BLE 只保留「低频状态心跳 + 保活」职责。
         // 立刻申请 LOW_POWER 连接间隔，避免相机和手机射频维持高刷新率持续耗电。
         runCatching {
@@ -1692,23 +1764,11 @@ class NikonBleGpsClient(private val context: Context) {
             @Deprecated("Deprecated in Java")
             override fun onStatusChanged(provider: String?, status: Int, extras: android.os.Bundle?) {}
         }
-        try {
-            when (prefs.getString("location_accuracy", "balanced")) {
-                "high" -> {
-                    manager.requestLocationUpdates(LocationManager.GPS_PROVIDER, 10_000L, 0f, listener, Looper.getMainLooper())
-                    manager.requestLocationUpdates(LocationManager.NETWORK_PROVIDER, 60_000L, 0f, listener, Looper.getMainLooper())
-                }
-                "low" -> manager.requestLocationUpdates(LocationManager.NETWORK_PROVIDER, 60_000L, 0f, listener, Looper.getMainLooper())
-                else -> {
-                    manager.requestLocationUpdates(LocationManager.GPS_PROVIDER, 30_000L, 0f, listener, Looper.getMainLooper())
-                    manager.requestLocationUpdates(LocationManager.NETWORK_PROVIDER, 120_000L, 0f, listener, Looper.getMainLooper())
-                }
-            }
-        } catch (_: Exception) {
-        }
-        manager.getLastKnownLocation(LocationManager.GPS_PROVIDER)?.let { rememberFix(it) }
         gpsManager = manager
         gpsListener = listener
+        applyLocationRequest()
+        manager.getLastKnownLocation(LocationManager.GPS_PROVIDER)?.let { rememberFix(it) }
+        registerScreenReceiver()
         // 网络定位不带海拔时靠气压计补，相机端才看得到高度
         startBarometer()
 
@@ -1719,21 +1779,127 @@ class NikonBleGpsClient(private val context: Context) {
             while (_phase.value == Phase.READY) {
                 if (!geoRecovering && !repairingBond && !gpsLoopBlocked) {
                     val location = lastLocation
-                    if (location != null) {
-                        if (System.currentTimeMillis() - lastGeoWriteAt >= 1500L) {
-                            val payload = buildGeoPayload(location)
-                            lastGeoWriteAt = System.currentTimeMillis()
-                            writeCharacteristic(NikonBleUuids.GEO, payload)
-                        }
-                    } else {
+                    if (location == null) {
                         log("还没拿到卫星定位，等待中…")
+                    } else {
+                        val now = System.currentTimeMillis()
+                        val previous = lastGeoSentLocation
+                        val moved = previous == null || distanceMeters(previous, location) >= geoMoveThresholdMeters
+                        // 设置页的间隔就是推送间隔，静止时按它补写；移动仍按 30 米位移触发。
+                        val settingsMinutes = prefs.getInt("interval_min", 5).takeIf { it in 1..60 } ?: 5
+                        val fallbackDue = now - lastGeoWriteAt >= settingsMinutes * 60_000L
+                        if (moved || fallbackDue) {
+                            val reason = if (moved) "位移 ≥ ${geoMoveThresholdMeters.toInt()} 米"
+                            else "静止 ${settingsMinutes} 分钟推送"
+                            writeGeo(location, reason)
+                        }
                     }
                 }
-                // 设置页可能改了间隔，每轮都重新读一次，下一次推送即生效。
-                val minutes = prefs.getInt("interval_min", _intervalMinutes.value).coerceAtLeast(1)
-                delay(minutes * 60_000L)
+                // 30 秒只做一次「位置变没变」判断；真正写 GEO 仍受 30 米位移 / 推送间隔约束。
+                delay(geoLoopTickMs)
             }
         }
+    }
+
+    private fun applyLocationRequest() {
+        val manager = gpsManager ?: return
+        val listener = gpsListener ?: return
+        runCatching { manager.removeUpdates(listener) }
+        val screenOn = (context.getSystemService(Context.POWER_SERVICE) as? PowerManager)
+            ?.isInteractive == true
+        try {
+            when {
+                !screenOn -> {
+                    // 熄屏只保留低速定位：GPS 2 分钟 / 100 米，网络 2 分钟。
+                    manager.requestLocationUpdates(
+                        LocationManager.GPS_PROVIDER, 120_000L, 100f, listener, Looper.getMainLooper()
+                    )
+                    manager.requestLocationUpdates(
+                        LocationManager.NETWORK_PROVIDER, 120_000L, 0f, listener, Looper.getMainLooper()
+                    )
+                }
+                prefs.getString("location_accuracy", "balanced") == "high" -> {
+                    manager.requestLocationUpdates(
+                        LocationManager.GPS_PROVIDER, 10_000L, 0f, listener, Looper.getMainLooper()
+                    )
+                    manager.requestLocationUpdates(
+                        LocationManager.NETWORK_PROVIDER, 60_000L, 0f, listener, Looper.getMainLooper()
+                    )
+                }
+                prefs.getString("location_accuracy", "balanced") == "low" -> {
+                    manager.requestLocationUpdates(
+                        LocationManager.NETWORK_PROVIDER, 60_000L, 0f, listener, Looper.getMainLooper()
+                    )
+                }
+                else -> {
+                    manager.requestLocationUpdates(
+                        LocationManager.GPS_PROVIDER, 30_000L, 0f, listener, Looper.getMainLooper()
+                    )
+                    manager.requestLocationUpdates(
+                        LocationManager.NETWORK_PROVIDER, 120_000L, 0f, listener, Looper.getMainLooper()
+                    )
+                }
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun registerScreenReceiver() {
+        if (screenReceiver != null) return
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                when (intent?.action) {
+                    Intent.ACTION_SCREEN_OFF, Intent.ACTION_SCREEN_ON -> {
+                        log("屏幕状态变化，重配定位请求")
+                        applyLocationRequest()
+                    }
+                }
+            }
+        }
+        runCatching {
+            val filter = IntentFilter().apply {
+                addAction(Intent.ACTION_SCREEN_ON)
+                addAction(Intent.ACTION_SCREEN_OFF)
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                context.registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
+            } else {
+                @Suppress("DEPRECATION")
+                context.registerReceiver(receiver, filter)
+            }
+            screenReceiver = receiver
+        }
+    }
+
+    private fun unregisterScreenReceiver() {
+        val receiver = screenReceiver ?: return
+        runCatching { context.unregisterReceiver(receiver) }
+        screenReceiver = null
+    }
+
+    private fun distanceMeters(a: Location, b: Location): Float {
+        val results = FloatArray(1)
+        Location.distanceBetween(a.latitude, a.longitude, b.latitude, b.longitude, results)
+        return results[0]
+    }
+
+    /** 只有真正写出一包才更新 lastGeoWriteAt；失败就等下一轮 30 秒重试。 */
+    private fun writeGeo(location: Location, reason: String): Boolean {
+        if (!gpsEnabled || _phase.value != Phase.READY) return false
+        val now = System.currentTimeMillis()
+        if (now - lastGeoWriteAt < 1500L) return false
+        val payload = buildGeoPayload(location)
+        DoukBleKeepAliveService.holdBriefWakeLock(context, 90_000L, "BLE GPS $reason")
+        val ok = writeCharacteristic(NikonBleUuids.GEO, payload)
+        if (ok) {
+            lastGeoWriteAt = now
+            lastGeoSentLocation = location
+            _statusDetail.value = "定位已发出，等待相机确认…"
+            log("GEO 自动推送（$reason）：已发出，等相机回执")
+        } else {
+            log("GEO 自动推送失败（$reason）：GATT 写槽忙或通道未就绪")
+        }
+        return ok
     }
 
     /** 把经纬度反查成中文地名（优先「市 + 区 + 街道/地标」），失败就退回经纬度文本。 */
@@ -1779,6 +1945,7 @@ class NikonBleGpsClient(private val context: Context) {
     private fun stopGpsLoop() {
         stopTimeKeepAlive()
         stopBarometer()
+        unregisterScreenReceiver()
         gpsJob?.cancel()
         gpsJob = null
         readyAt = 0L
@@ -1792,6 +1959,7 @@ class NikonBleGpsClient(private val context: Context) {
         }
         gpsManager = null
         gpsListener = null
+        lastGeoSentLocation = null
     }
 
     // ---------------------------------------------------------------- GATT 工具
@@ -2014,3 +2182,5 @@ class NikonBleGpsClient(private val context: Context) {
         closeGatt()
     }
 }
+
+

@@ -28,6 +28,21 @@ object PhotoGpsStamp {
     /** ExifInterface 能写 EXIF 的容器：JPEG 与 HEIF/HEIC。PNG/WebP 不在这里处理。 */
     private val WRITABLE_EXT = setOf("jpg", "jpeg", "heic", "heif")
 
+    /** 照片本身是否已经有有效 GPS：有就不要再覆盖用户/相机写入的位置。 */
+    fun hasLocation(context: Context?, pathOrUri: String): Boolean {
+        return runCatching {
+            val exif = if (pathOrUri.startsWith("content://", ignoreCase = true)) {
+                val uri = Uri.parse(pathOrUri)
+                context?.contentResolver?.openInputStream(uri)?.use { ExifInterface(it) }
+            } else {
+                val file = File(pathOrUri)
+                if (file.exists() && file.length() > 0L) ExifInterface(file) else null
+            } ?: return false
+            val latLong = exif.latLong ?: return false
+            latLong.size >= 2 && !(latLong[0] == 0.0 && latLong[1] == 0.0)
+        }.getOrDefault(false)
+    }
+
     fun stamp(
         context: Context?,
         pathOrUri: String,

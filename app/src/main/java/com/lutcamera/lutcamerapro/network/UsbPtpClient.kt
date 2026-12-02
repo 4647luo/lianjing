@@ -58,6 +58,14 @@ class UsbPtpClient {
     private val _isConnected = MutableStateFlow(false)
     val isConnected = _isConnected.asStateFlow()
 
+    /** 当前会话的协议档案；未识别机型自动落到通用档案。 */
+    private val _protocol = MutableStateFlow(NikonProtocols.GENERIC)
+    val protocol = _protocol.asStateFlow()
+
+    /** USB 描述符上报的机身型号；取不到时显示「USB 尼康相机」。 */
+    private val _cameraModel = MutableStateFlow("")
+    val cameraModel = _cameraModel.asStateFlow()
+
     private val _isLiveViewActive = MutableStateFlow(false)
     val isLiveViewActive = _isLiveViewActive.asStateFlow()
 
@@ -166,9 +174,21 @@ class UsbPtpClient {
                 val resp = readPtpResponse()
                 Log.d(TAG, "USB OpenSession success: ${resp.size} bytes")
 
+                // 先用 USB 描述符里的 productName 选协议档案：尼康这里一般就是
+                // `NIKON Z 50_2` / `NIKON D780`，足够命中机型；不认识就落到通用档案。
+                // 不再额外发 0x1001 去问型号，避免在 USB 数据/响应容器边界上多一次往返。
+                val reportedModel = device.productName.orEmpty().trim()
+                val profile = NikonProtocols.of(reportedModel)
+                _protocol.value = profile
+                _cameraModel.value = reportedModel.ifBlank { "USB 尼康相机" }
+                // 取景命令也按档案初始化；LEGACY_ONLY 的机身不要先撞一次 0x9428。
+                frameCommand = profile.firstLiveViewOpcode
+                Log.i(TAG, "PROTOCOL_SELECT id=${profile.id} model=$reportedModel " +
+                    "liveView=${profile.liveViewFrame.name} fastHandles=${profile.fastStorageHandles}")
+
                 _isConnected.value = true
                 recoverAttempts = 0
-                val cameraName = device.productName ?: "USB 尼康相机"
+                val cameraName = _cameraModel.value
                 withContext(Dispatchers.Main) {
                     listener?.onConnected(cameraName)
                     listener?.onLog("🟢 USB 线控通道就绪: $cameraName")
@@ -193,6 +213,9 @@ class UsbPtpClient {
 
     fun disconnect() {
         _isConnected.value = false
+        _protocol.value = NikonProtocols.GENERIC
+        _cameraModel.value = ""
+        frameCommand = 0x9428
         stopLiveView()
 
         interruptJob?.cancel()
@@ -278,6 +301,7 @@ class UsbPtpClient {
     fun startLiveView() {
         if (!_isConnected.value || _isLiveViewActive.value) return
         _isLiveViewActive.value = true
+        frameCommand = _protocol.value.firstLiveViewOpcode
 
         liveViewJob = scope.launch(Dispatchers.IO) {
             try {
@@ -297,7 +321,7 @@ class UsbPtpClient {
                 }
 
                 withContext(Dispatchers.Main) {
-                    listener?.onLog("🚀 USB LiveView 实时图传启动 (0x9428 优先)")
+                    listener?.onLog("🚀 USB LiveView 实时图传启动 (${_protocol.value.label} · 0x${"%04X".format(frameCommand)})")
                 }
 
                 while (isActive && _isLiveViewActive.value && _isConnected.value) {
@@ -494,8 +518,10 @@ class UsbPtpClient {
                 val rawData = readPtpDataStream() ?: return null
                 val type = ByteBuffer.wrap(rawData).order(ByteOrder.LITTLE_ENDIAN).getShort(4).toInt()
                 if (type != USB_CONTAINER_DATA.toInt()) {
-                    // 这台机器不支持 0x9428（Z50II 之外的老机型）→ 换成 0x9203
-                    if (frameCommand == 0x9428) frameCommand = 0x9203
+                    // 只有允许 0x9428 的档案才降级；LEGACY_ONLY 本来就用 0x9203
+                    if (frameCommand == 0x9428 && _protocol.value.allowsExtendedLiveView) {
+                        frameCommand = 0x9203
+                    }
                     return null
                 }
                 val jpegStart = findJpegMarker(rawData, 0xFF.toByte(), 0xD8.toByte())

@@ -88,7 +88,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import com.lutcamera.lutcamerapro.network.CameraHotspot
 import com.lutcamera.lutcamerapro.network.CameraLanProbe
-import com.lutcamera.lutcamerapro.network.nikon.ble.NikonBleGpsClient
+import com.lutcamera.lutcamerapro.network.nikon.ble.BleGpsClient
 import com.lutcamera.lutcamerapro.network.nikon.ble.NikonBleRemoteClient
 
 @Composable
@@ -145,12 +145,15 @@ fun DeviceScreen(
         AlertDialog(
             onDismissRequest = { state.dismissLockedImport() },
             title = {
-                Text(if (onlyNew) "导入连接后新增的锁定照片？" else "导入相机里所有锁定照片？")
+                Text(
+                    if (onlyNew) "导入连接后新增的 ${state.lockedPromptCount} 个保护文件？"
+                    else "导入相机里 ${state.lockedPromptCount} 个保护文件？"
+                )
             },
             text = {
                 Text(
-                    if (onlyNew) "只导入本次连接相机之后新拍/新锁定的文件，已经锁定过的旧文件不会重复导入。"
-                    else "导入相机里所有标了保护/锁定的文件，逐张保存到手机，耗时取决于数量。"
+                    if (onlyNew) "只导入本次连接相机之后新拍、并且已在机身上设为保护的文件；旧文件不会重复导入。"
+                    else "把相机里已设为保护的文件逐张保存到手机，图片大小、格式、视频与保存位置都按「保护文件」里的设置。"
                 )
             },
             confirmButton = {
@@ -348,7 +351,7 @@ fun DeviceScreen(
 
 }
 
-/** 应用内加入相机热点：扫到的相机 SSID 一键填，也可以手动输 SSID 与机身显示的密码。 */
+/** 相机热点入口：默认引导到系统 Wi‑Fi，应用内直接加入只作备用。 */
 @Composable
 internal fun CameraHotspotDialog(state: DoukState, onClose: () -> Unit) {
     val context = LocalContext.current
@@ -403,7 +406,7 @@ internal fun CameraHotspotDialog(state: DoukState, onClose: () -> Unit) {
         text = {
             Column {
                 Text(
-                    "不跳系统设置，直接由应用加入相机热点。相机需先进入「连接至智能设备」，屏幕上会显示热点名与密码。",
+                    "推荐先在系统 Wi‑Fi 里连上相机热点，再回到本页点「搜索相机设备」。系统会记住这条网络，比应用内直接加入更稳。",
                     fontSize = 12.sp,
                     color = DoukColors.textSecondary
                 )
@@ -510,29 +513,41 @@ internal fun CameraHotspotDialog(state: DoukState, onClose: () -> Unit) {
                     onValueChange = { password = it },
                     singleLine = true,
                     shape = DoukShapes.cardSmall,
-                    label = { Text("热点密码（相机屏幕上显示；开放热点留空）", fontSize = 12.sp) },
+                    label = { Text("热点密码（仅「应用内加入」需要；系统 Wi‑Fi 里直接输）", fontSize = 12.sp) },
                     textStyle = androidx.compose.ui.text.TextStyle(fontSize = 14.sp),
                     modifier = Modifier.fillMaxWidth()
                 )
                 Spacer(Modifier.height(8.dp))
                 Text(
-                    "加入成功后会自动找 15740 端口并直接连相机；下次会记住这组热点名与密码。",
+                    "走系统 Wi‑Fi 时不用在这里填密码；只有点下面的「应用内加入」才用 SSID 和密码。",
                     fontSize = 11.sp,
                     color = DoukColors.textSecondary
                 )
+                Spacer(Modifier.height(4.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End
+                ) {
+                    TextButton(onClick = onClose) {
+                        Text("取消", fontSize = 12.sp, color = DoukColors.textSecondary)
+                    }
+                }
             }
         },
         confirmButton = {
             TextButton(onClick = {
-                state.joinCameraHotspot(context, ssid, password)
+                state.guideHotspotInSystem(context, ssid)
                 onClose()
             }) {
-                Text("连接", style = DoukType.title, color = DoukColors.accent)
+                Text("去系统 Wi‑Fi 连接", style = DoukType.title, color = DoukColors.accent)
             }
         },
         dismissButton = {
-            TextButton(onClick = onClose) {
-                Text("取消", style = DoukType.title, color = DoukColors.textSecondary)
+            TextButton(onClick = {
+                state.joinCameraHotspot(context, ssid, password)
+                onClose()
+            }) {
+                Text("应用内加入", style = DoukType.title, color = DoukColors.textSecondary)
             }
         }
     )
@@ -1030,7 +1045,7 @@ private fun BleRemoteCard(state: DoukState, context: android.content.Context) {
                 ServiceAction("扫描蓝牙相机") {
                     withPermission {
                         // 同一条蓝牙链路不能同时扮演 GPS 与遥控，先断开 GPS 连接
-                        if (state.ble.phase.value == NikonBleGpsClient.Phase.READY) state.ble.disconnect()
+                        if (state.ble.phase.value == BleGpsClient.Phase.READY) state.ble.disconnect()
                         state.bleRemote.startScan()
                     }
                 }
@@ -1043,7 +1058,7 @@ private fun BleRemoteCard(state: DoukState, context: android.content.Context) {
                             .doukCardSurface(DoukShapes.cardSmall, baseColor = DoukColors.surfaceMuted)
                             .clickable {
                                 withPermission {
-                                    if (state.ble.phase.value == NikonBleGpsClient.Phase.READY) state.ble.disconnect()
+                                    if (state.ble.phase.value == BleGpsClient.Phase.READY) state.ble.disconnect()
                                     state.bleRemote.connect(camera)
                                 }
                             }
@@ -1148,7 +1163,7 @@ private fun BleGpsCard(state: DoukState, context: android.content.Context) {
     val payloadAltitudeSrc by state.ble.lastAltitudeSource.collectAsStateWithLifecycle()
     val pushConfirmed by state.ble.lastPushConfirmed.collectAsStateWithLifecycle()
 
-    val ready = phase == com.lutcamera.lutcamerapro.network.nikon.ble.NikonBleGpsClient.Phase.READY
+    val ready = phase == com.lutcamera.lutcamerapro.network.nikon.ble.BleGpsClient.Phase.READY
     // 设备页的「多久之前」每 30 秒刷新一次；只在这张卡可见时跑，退出设备页就停。
     val now by produceState(System.currentTimeMillis(), ready) {
         while (true) {
@@ -1669,3 +1684,4 @@ private fun removeEdgeWhiteBackground(src: Bitmap): Bitmap? {
     }
     return Bitmap.createBitmap(pixels, w, h, Bitmap.Config.ARGB_8888)
 }
+

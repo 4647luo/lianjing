@@ -41,9 +41,9 @@ class AppForegroundService : Service() {
         const val EXTRA_VENDOR_ID = "extra_vendor_id"
         const val EXTRA_PRODUCT_ID = "extra_product_id"
 
-        const val RELATIVE_PATH_ORIGINALS = "Pictures/LutCameraPro/Originals"
-        const val RELATIVE_PATH_RENDERED = "Pictures/LutCameraPro/Rendered"
-        const val RELATIVE_PATH_RAW = "Download/LutCameraPro/RAW"
+        const val RELATIVE_PATH_ORIGINALS = "Pictures/连镜/Originals"
+        const val RELATIVE_PATH_RENDERED = "Pictures/连镜/Rendered"
+        const val RELATIVE_PATH_RAW = "Download/连镜/RAW"
 
         private val _isWatching = MutableStateFlow(false)
         val isWatching = _isWatching.asStateFlow()
@@ -317,7 +317,7 @@ class AppForegroundService : Service() {
 
     private fun buildNotification(contentText: String): Notification {
         return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle("LutCameraPro Background Service")
+            .setContentTitle("连镜后台服务")
             .setContentText(contentText)
             .setSmallIcon(android.R.drawable.ic_menu_camera)
             .setOngoing(true)

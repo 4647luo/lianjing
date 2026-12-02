@@ -655,7 +655,7 @@ object WatermarkExportEngine {
                 make.isNotBlank() && model.isNotBlank() -> if (model.startsWith(make, ignoreCase = true)) model else "$make $model"
                 model.isNotBlank() -> model
                 make.isNotBlank() -> make
-                else -> "LutCamera Pro"
+                else -> "连镜"
             }
             if (state.showLogo) cameraName else ""
         }

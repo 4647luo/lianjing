@@ -3,8 +3,8 @@ package com.lutcamera.lutcamerapro.network
 /**
  * 尼康机身代际：决定热点地址、探测预算和失败提示。
  *
- * 三代（Z8/Z9/Zf/Z6III/Z5II/Z50II 这一批）的热点起得最快，基本落在
- * 192.168.1.1；二代（Z6II/Z7II/D780/D500 等 SnapBridge 世代）常见 .1 与 .10
+ * 三代（Z8/Z9/ZR/Zf/Z6III/Z5II/Z50II 这一批）的热点起得最快，基本落在
+ * 192.168.1.1；二代（Z6II/Z7II/D780/D500 等 Wi-Fi 世代）常见 .1 与 .10
  * 两种 DHCP 结果；一代（WU‑1a/b、D5300/D7100/J5）热点栈最弱，端口开放慢，
  * 探测窗口要给宽一点，否则第一次必然判成不可达。
  */
@@ -42,7 +42,7 @@ enum class NikonGeneration(val label: String) {
 
     companion object {
         private val GEN3_MODELS = listOf(
-            "Z8", "Z9", "Zf", "Z6III", "Z5II", "Z50II", "Z6III", "Z7III"
+            "Z8", "Z9", "ZR", "Zf", "Z6III", "Z5II", "Z5IIC", "Z50II", "Z7III"
         )
         private val GEN2_MODELS = listOf(
             "Z6II", "Z7II", "Z6", "Z7", "Z5", "Z50", "Zfc", "Z30",

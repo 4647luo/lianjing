@@ -1,12 +1,14 @@
-package com.lutcamera.lutcamerapro.ui.douk
+﻿package com.lutcamera.lutcamerapro.ui.douk
 
 import android.app.Activity
+import android.Manifest
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.ContentValues
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
@@ -18,6 +20,7 @@ import androidx.activity.compose.BackHandler
 import com.lutcamera.lutcamerapro.network.nikon.ble.DoukBleKeepAliveService
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -290,8 +293,8 @@ fun DoukSettingsScreen(state: DoukState) {
     var saveFormat by remember { mutableStateOf(DoukPrefs.saveFormat) }
     // 图库默认打开来源：相机内 / 应用内 / 手机内
     var galleryDefault by remember { mutableStateOf(DoukPrefs.galleryDefaultSource) }
-    var galleryPreload by remember { mutableStateOf(DoukPrefs.galleryCameraPreload) }
     var galleryLoadAll by remember { mutableStateOf(DoukPrefs.galleryLoadAll) }
+    var galleryOriginal by remember { mutableStateOf(DoukPrefs.galleryShowOriginal) }
     // 参数卡片分组：卡片列表页 / 单卡编辑页共用的模式与当前卡 id
     var groupMode by remember { mutableStateOf(CaptureMode.STILL) }
     var editingGroupId by remember { mutableStateOf<String?>(null) }
@@ -356,22 +359,38 @@ fun DoukSettingsScreen(state: DoukState) {
         }
     }
 
-    // LUT / 滤镜导入：选文件后拷进 filesDir/lut，图库与预览共用
-    val lutPicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
-        if (uri != null) {
-            val name = displayName(context, uri) ?: "lut-${System.currentTimeMillis()}.cube"
-            val dst = File(DoukPrefs.lutDir(context), name)
-            runCatching {
-                context.contentResolver.openInputStream(uri)?.use { input ->
-                    dst.outputStream().use { output -> input.copyTo(output) }
-                }
-            }.onSuccess {
-                lutCount = DoukPrefs.importedResources(context).size
-                lutBytes = DoukPrefs.dirSize(DoukPrefs.lutDir(context))
-                filterFiles = DoukPrefs.importedResources(context).map { it.name }
-                Toast.makeText(context, "已导入 $name", Toast.LENGTH_SHORT).show()
-            }
+    // LUT / 滤镜导入：两个按钮分别限制后缀，避免把 NP3 当 LUT、把 cube 当滤镜
+    fun importResource(uri: Uri?, allowed: Set<String>, label: String) {
+        if (uri == null) return
+        val name = displayName(context, uri) ?: "resource-${System.currentTimeMillis()}.dat"
+        val ext = name.substringAfterLast('.', "").lowercase()
+        if (ext !in allowed) {
+            Toast.makeText(
+                context,
+                "$label 支持 ${allowed.joinToString(" / ") { ".$it" }}，这个文件是 .$ext",
+                Toast.LENGTH_LONG
+            ).show()
+            return
         }
+        val dst = File(DoukPrefs.lutDir(context), name)
+        runCatching {
+            context.contentResolver.openInputStream(uri)?.use { input ->
+                dst.outputStream().use { output -> input.copyTo(output) }
+            } ?: error("读不到文件")
+        }.onSuccess {
+            lutCount = DoukPrefs.importedResources(context).size
+            lutBytes = DoukPrefs.dirSize(DoukPrefs.lutDir(context))
+            filterFiles = DoukPrefs.importedResources(context).map { it.name }
+            Toast.makeText(context, "已导入 $name", Toast.LENGTH_SHORT).show()
+        }.onFailure {
+            Toast.makeText(context, "导入失败：${it.message ?: "文件不可读"}", Toast.LENGTH_LONG).show()
+        }
+    }
+    val lutPicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        importResource(uri, setOf("cube", "3dl", "look"), "LUT")
+    }
+    val filterPicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        importResource(uri, setOf("np3", "ncp", "np2"), "滤镜")
     }
 
     // ===== 预设导入 / 导出 =====
@@ -429,12 +448,18 @@ fun DoukSettingsScreen(state: DoukState) {
         }
     }
 
+    // 保存诊断包的 SAF 回调发生在选择器返回之后，先把用户填的问题描述暂存下来
+    var pendingDiagnosticIssue by remember { mutableStateOf("") }
     val diagnosticsExportLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.CreateDocument("application/zip")
     ) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
         scope.launch {
-            val msg = withContext(Dispatchers.IO) { DoukDiagnostics.exportSafely(context, uri) }
+            val meta = diagnosticMeta(state)
+            val issue = pendingDiagnosticIssue
+            val msg = withContext(Dispatchers.IO) {
+                DoukDiagnostics.exportSafely(context, uri, issue, meta)
+            }
             Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
         }
     }
@@ -597,7 +622,7 @@ fun DoukSettingsScreen(state: DoukState) {
                 val qr by produceState<Bitmap?>(initialValue = null) {
                     value = withContext(Dispatchers.IO) {
                         runCatching {
-                            BitmapFactory.decodeResource(context.resources, R.drawable.douk_support_qr)
+                            BitmapFactory.decodeResource(context.resources, R.drawable.lenslink_support_qr)
                         }.getOrNull()
                     }
                 }
@@ -686,11 +711,13 @@ fun DoukSettingsScreen(state: DoukState) {
     } else if (showFeedback) {
         FeedbackPanel(
             onBack = { showFeedback = false },
-            onSaveDiagnostics = {
+            onSaveDiagnostics = { issue ->
+                pendingDiagnosticIssue = issue
                 val stamp = SimpleDateFormat("yyyyMMdd-HHmm", Locale.US).format(Date())
                 diagnosticsExportLauncher.launch("lianjing-diagnostics-$stamp.zip")
             },
             onSendMail = { withLogs, issue ->
+                val meta = diagnosticMeta(state)
                 if (withLogs) {
                     scope.launch {
                         val msg = withContext(Dispatchers.IO) {
@@ -698,8 +725,9 @@ fun DoukSettingsScreen(state: DoukState) {
                                 context,
                                 FEEDBACK_MAIL,
                                 feedbackSubject(issue),
-                                feedbackBody(issue),
-                                issue
+                                feedbackBody(issue, meta),
+                                issue,
+                                meta
                             ).fold(
                                 { "已生成诊断包并拉起邮件客户端，请确认收件人后发送" },
                                 { "发送失败：${it.message}" }
@@ -708,7 +736,7 @@ fun DoukSettingsScreen(state: DoukState) {
                         Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
                     }
                 } else {
-                    sendFeedback(context, issue)
+                    sendFeedback(context, issue, meta)
                 }
             }
         )
@@ -719,7 +747,12 @@ fun DoukSettingsScreen(state: DoukState) {
             onChangelog = { aboutInfo = "changelog" },
             onFeedback = { showFeedback = true },
             onTerms = { aboutInfo = "terms" },
-            onDonate = { aboutInfo = "donate" }
+            onDonate = { aboutInfo = "donate" },
+            language = language,
+            onLanguage = {
+                showAbout = false
+                subPage = "language"
+            }
         )
     } else if (downloadPage == "auto") {
         DownloadPanel(
@@ -730,7 +763,10 @@ fun DoukSettingsScreen(state: DoukState) {
             onEnabled = {
                 autoDl = it
                 DoukPrefs.autoDownload = it
-                state.vm.setAutoTransfer(it && DoukPrefs.downloadFormat != "不下载")
+                state.vm.setAutoTransfer(
+                    it && (DoukPrefs.downloadFormat != "不下载" ||
+                        DoukPrefs.downloadVideoFormat != "不下载")
+                )
             },
             options = listOf(
                 DownloadOption(
@@ -747,7 +783,9 @@ fun DoukSettingsScreen(state: DoukState) {
                 ) { v ->
                     dlFormat = v
                     DoukPrefs.downloadFormat = v
-                    state.vm.setAutoTransfer(autoDl && v != "不下载")
+                    state.vm.setAutoTransfer(
+                        autoDl && (v != "不下载" || DoukPrefs.downloadVideoFormat != "不下载")
+                    )
                 },
                 DownloadOption(
                     "视频大小",
@@ -760,7 +798,13 @@ fun DoukSettingsScreen(state: DoukState) {
                     "选「不下载」就只回传图片",
                     dlVideoFormat,
                     listOf("MOV", "MP4", "全部格式", "不下载")
-                ) { v -> dlVideoFormat = v; DoukPrefs.downloadVideoFormat = v },
+                ) { v ->
+                    dlVideoFormat = v
+                    DoukPrefs.downloadVideoFormat = v
+                    state.vm.setAutoTransfer(
+                        autoDl && (DoukPrefs.downloadFormat != "不下载" || v != "不下载")
+                    )
+                },
                 DownloadOption(
                     "保存位置",
                     "App 相册或手机相册",
@@ -772,37 +816,19 @@ fun DoukSettingsScreen(state: DoukState) {
             onBack = { downloadPage = null }
         )
     } else if (downloadPage == "locked") {
-        // 进这一页时按当前设置静默核一遍：状态行显示的是这次的真实结果，
-        // 而不是上一轮留下的旧文案（旧文案会把「已导入过」误报成「格式不对」）。
-        LaunchedEffect(Unit) {
-            if (!(state.isConnected && DoukPrefs.lockedOnly && DoukPrefs.lockedAutoImport)) {
-                return@LaunchedEffect
-            }
-            // 后台巡检可能刚好在跑，等它这一轮结束再扫，否则会直接 return 掉、状态行还是旧的
-            repeat(4) {
-                if (!state.vm.isImportingLocked) {
-                    state.vm.importLockedPhotos(
-                        onlyAfterConnect = DoukPrefs.lockedNewOnly,
-                        quiet = true
-                    )
-                    return@LaunchedEffect
-                }
-                kotlinx.coroutines.delay(1_500)
-            }
-        }
         DownloadPanel(
             title = "下载保护文件",
-            enabledTitle = "只下载相机里锁定的文件",
-            enabledSubtitle = "按相机的锁定标记挑选",
+            enabledTitle = "只下载相机里保护的文件",
+            enabledSubtitle = "按相机的保护标记挑选",
             enabled = lockedOnly,
             onEnabled = {
                 lockedOnly = it
                 DoukPrefs.lockedOnly = it
                 // 只保留顶部一个总开关：它同时决定「连接后自动导入」是否工作，
-                // 不再在下面重复放一个「连接相机后导入锁定照片」开关。
+                // 不再在下面重复放一个「连接相机后导入保护照片」开关。
                 lkAuto = it
                 DoukPrefs.lockedAutoImport = it
-                // 用户刚打开这个开关时，相机里已有的锁定文件就是他要的文件。
+                // 用户刚打开这个开关时，相机里已有的保护文件就是他要的文件。
                 // 「仅连接后新增」的分界只用于之后的自动巡检，这里先无条件导入全部，
                 // 否则已连接状态下打开开关什么都不会发生。
                 if (it) {
@@ -844,7 +870,7 @@ fun DoukSettingsScreen(state: DoukState) {
             optionsEnabled = lockedOnly,
             footnote = if (lockedOnly) {
                 "自动导入已开启：" +
-                    (if (lkNewOnly) "只导入连接后新增的锁定文件" else "导入相机内全部锁定文件") +
+                    (if (lkNewOnly) "只导入连接后新增的保护文件" else "导入相机内全部保护文件") +
                     (if (lkAsk) "，导入前先确认。" else "。")
             } else {
                 "总开关关闭：不会自动导入。"
@@ -866,7 +892,7 @@ fun DoukSettingsScreen(state: DoukState) {
                         Spacer(modifier = Modifier.height(2.dp))
                         Text(
                             if (lkNewOnly) "只导入连接后新增的文件"
-                            else "导入相机内所有已锁定文件",
+                            else "导入相机内所有已保护文件",
                             style = DoukType.caption,
                             color = DoukColors.textSecondary
                         )
@@ -915,7 +941,7 @@ fun DoukSettingsScreen(state: DoukState) {
                 }
                 Spacer(modifier = Modifier.height(14.dp))
                 SheetPrimaryButton(
-                    "立即导入相机内的全部锁定文件",
+                    "立即导入相机内的全部保护文件",
                     enabled = lockedOnly
                 ) {
                     state.vm.importLockedPhotos(onlyAfterConnect = false)
@@ -1098,14 +1124,15 @@ fun DoukSettingsScreen(state: DoukState) {
                 val files = remember(lutCount, categoryTick) { DoukPrefs.importedResources(context) }
                 val tick = categoryTick
                 Text(
-                    "两类文件分开管理：LUT（.cube / .3dl / .look）用于视频监看与灰片还原；滤镜（尼康 .NP3 / .NCP / .NP2）用于图片风格。" +
-                        "每条再标适用范围，标了「视频」的会出现在监看 LUT 列表，标了「图片」的只出现在图片编辑器。",
-                    fontSize = 12.sp,
+                    "导入",
+                    style = DoukType.section,
                     color = DoukColors.textSecondary
                 )
-                Spacer(modifier = Modifier.height(16.dp))
-                SheetPrimaryButton("导入 LUT / 滤镜") { lutPicker.launch("*/*") }
-                Spacer(modifier = Modifier.height(18.dp))
+                Spacer(modifier = Modifier.height(10.dp))
+                SheetPrimaryButton("导入 LUT 文件") { lutPicker.launch("*/*") }
+                Spacer(modifier = Modifier.height(10.dp))
+                SheetSecondaryButton("导入滤镜文件") { filterPicker.launch("*/*") }
+                Spacer(modifier = Modifier.height(20.dp))
                 if (files.isEmpty()) {
                     SettingCard {
                         Text(
@@ -1150,7 +1177,7 @@ fun DoukSettingsScreen(state: DoukState) {
             }
 
             // ===== GPS 数据导入 =====
-            "gps" -> GpsPanel(ble = state.ble, onBack = back)
+            "gps" -> GpsPanel(ble = state.ble, vm = state.vm, onBack = back)
 
             // ===== 储存 =====
             "storage" -> SettingsSubPage(title = "储存", onBack = back) {
@@ -1844,7 +1871,7 @@ fun DoukSettingsScreen(state: DoukState) {
             SettingCard {
                 SettingSwitchRow(
                     title = "自动连接",
-                    subtitle = "未连接时重连上次相机",
+                    subtitle = "打开后扫描到的相机自动匹配连接，无需手动选择",
                     checked = autoConnect,
                     onCheckedChange = {
                         autoConnect = it
@@ -1897,7 +1924,7 @@ fun DoukSettingsScreen(state: DoukState) {
                 SettingDivider()
                 SettingRow(
                     title = "保护文件",
-                    subtitle = "导入相机里锁定的文件",
+                    subtitle = "导入相机里保护的文件",
                     value = if (lockedOnly) "已开启" else "已关闭"
                 ) { downloadPage = "locked" }
                 SettingDivider()
@@ -1941,16 +1968,6 @@ fun DoukSettingsScreen(state: DoukState) {
                     if (lutCount == 0) "LUT、滤镜与预设" else "已导入 $lutCount 个（${DoukPrefs.readableSize(lutBytes)}）",
                     null
                 ) { subPage = "resources" }
-                SettingDivider()
-                SettingSwitchRow(
-                    title = "相机预读",
-                    subtitle = "后台预读，打开即看",
-                    checked = galleryPreload,
-                    onCheckedChange = {
-                        galleryPreload = it
-                        DoukPrefs.galleryCameraPreload = it
-                    }
-                )
                 SettingDivider()
                 SettingRow(
                     "导出格式",
@@ -2000,12 +2017,24 @@ fun DoukSettingsScreen(state: DoukState) {
                 }
                 SettingDivider()
                 SettingSwitchRow(
-                    title = "全部加载",
-                    subtitle = "关闭则先载最新一批",
+                    title = "图库图片加载",
+                    subtitle = if (galleryLoadAll) "已打开：进图库后继续加载全部照片"
+                    else "关闭：只显示相机内最新一批缩略图",
                     checked = galleryLoadAll,
                     onCheckedChange = {
                         galleryLoadAll = it
                         DoukPrefs.galleryLoadAll = it
+                    }
+                )
+                SettingDivider()
+                SettingSwitchRow(
+                    title = "加载相机原图",
+                    subtitle = if (galleryOriginal) "点开相机照片直接加载原图"
+                    else "打开后点开相机图片直接加载原图",
+                    checked = galleryOriginal,
+                    onCheckedChange = {
+                        galleryOriginal = it
+                        DoukPrefs.galleryShowOriginal = it
                     }
                 )
             }
@@ -2015,13 +2044,13 @@ fun DoukSettingsScreen(state: DoukState) {
             Spacer(modifier = Modifier.height(18.dp))
             SectionTitle("通用")
             SettingCard {
-                SettingRow("GPS 导入", gpsSummary(DoukPrefs.gpsAttachImport, DoukPrefs.gpsAttachBle), null) {
+                SettingRow("GPS 定位", gpsSummary(DoukPrefs.gpsAttachImport, DoukPrefs.gpsAttachBle, DoukPrefs.gpsAttachCamera), null) {
                     subPage = "gps"
                 }
                 SettingDivider()
                 SettingSwitchRow(
                     title = "快速预览",
-                    subtitle = "拍完立刻显示成片",
+                    subtitle = "拍完立刻显示相机最新一张",
                     checked = previewOnCapture,
                     onCheckedChange = {
                         previewOnCapture = it
@@ -2029,17 +2058,11 @@ fun DoukSettingsScreen(state: DoukState) {
                     }
                 )
                 SettingDivider()
-                SettingRow(
-                    title = "设备图片",
-                    subtitle = if (photoPath.isBlank()) "点按选择设备页配图" else "点按可更换或删除",
-                    onClick = { showPhotoSheet = true }
-                )
-                SettingDivider()
                 SettingRow("外观设置", "$themeColor · $darkMode", null) { subPage = "appearance" }
                 SettingDivider()
                 SettingRow(
                     title = "后台保活",
-                    subtitle = "连接时保持运行",
+                    subtitle = "前台服务保持连接；只在握手、GPS 推送和传输时短暂唤醒，默认不申请白名单",
                     value = if (DoukBleKeepAliveService.isBatteryOptimizationIgnored(context)) "无限制" else "去设置"
                 ) {
                     DoukBleKeepAliveService.requestIgnoreBatteryOptimizations(context)
@@ -2049,13 +2072,18 @@ fun DoukSettingsScreen(state: DoukState) {
                     subPage = "storage"
                 }
                 SettingDivider()
-                SettingRow("语言设置", "中文 / English", language) { subPage = "language" }            }
+                SettingRow(
+                    title = "设备页封面",
+                    subtitle = if (photoPath.isBlank()) "点按选择设备页封面" else "点按可更换或删除",
+                    onClick = { showPhotoSheet = true }
+                )
+            }
 
             // 设备图片：点开这一行先给出「选择图片 / 删除图片」两个动作
             if (showPhotoSheet) {
                 AlertDialog(
                     onDismissRequest = { showPhotoSheet = false },
-                    title = { Text("设备图片") },
+                    title = { Text("设备页封面") },
                     text = {
                         Column {
                             PhotoSheetAction("选择图片", DoukColors.accent) {
@@ -2080,8 +2108,8 @@ fun DoukSettingsScreen(state: DoukState) {
             if (showPhotoDelete) {
                 AlertDialog(
                     onDismissRequest = { showPhotoDelete = false },
-                    title = { Text("删除设备页图片") },
-                    text = { Text("删除后设备页会回到默认的相机占位图，之后仍可从相册重新选一张。") },
+                    title = { Text("删除设备页封面") },
+                    text = { Text("删除后设备页会回到默认占位图，之后仍可从相册重新选一张封面。") },
                     confirmButton = {
                         TextButton(onClick = {
                             showPhotoDelete = false
@@ -2089,7 +2117,7 @@ fun DoukSettingsScreen(state: DoukState) {
                             DoukPrefs.cameraPhotoPath = ""
                             photoPath = ""
                             state.photoVersion++
-                            Toast.makeText(context, "已删除设备页图片", Toast.LENGTH_SHORT).show()
+                            Toast.makeText(context, "已删除设备页封面", Toast.LENGTH_SHORT).show()
                         }) { Text("删除", color = DoukColors.danger) }
                     },
                     dismissButton = {
@@ -2128,7 +2156,7 @@ fun DoukSettingsScreen(state: DoukState) {
                     ) {
                         Image(
                             // adaptive-icon 是 XML，Compose 的 painterResource 读不了，这里用导出的位图版
-                            painter = painterResource(id = R.drawable.douk_app_icon),
+                            painter = painterResource(id = R.drawable.lenslink_app_icon),
                             contentDescription = "连镜",
                             modifier = Modifier.size(52.dp),
                             contentScale = ContentScale.Crop
@@ -2160,6 +2188,62 @@ fun DoukSettingsScreen(state: DoukState) {
 private data class ChangelogEntry(val version: String, val lines: List<String>)
 
 private val CHANGELOG_ENTRIES = listOf(
+    ChangelogEntry(
+        "1.3.37",
+        listOf(
+            "· 名称清理：设置页旧版目录说明不再显示内部旧名；协议来源改用中性表述。",
+            "· 兼容：包名、PTP 身份与旧设置键不变，已有设备、配对记录与照片目录继续可用。",
+        )
+    ),
+    ChangelogEntry(
+        "1.3.36",
+        listOf(
+            "· 机型：ZR、Z5IIC 归入新 Z；D810/D850 加入单反能力表；旧 Z 的蓝牙 GPS 说明按相机热点/电脑会话修正。",
+            "· 连接：旧 Z 在手机热点/本地 Wi‑Fi 明确走 Computer 受限会话；不再把正常的电脑受限会话误判成待配对。",
+            "· 图库：电脑受限会话放行只读命令，可浏览/下载；删除、写入、拍摄与 GPS 仍会被拦截。",
+            "· 通道：STA 不再一律写成手机热点，按本机热点实测区分手机热点与路由器局域网。",
+            "· 蓝牙：Z8 的 Z8 / Z_8 广播名纳入扫描匹配。",
+        )
+    ),
+    ChangelogEntry(
+        "1.3.35",
+        listOf(
+            "· GPS：设置项改为「推送间隔」，并新增 1 分钟、2 分钟、3 分钟选项。",
+            "· GPS：静止时按所选推送间隔写入，蓝牙与 Wi‑Fi PTP 共用；移动超过 30 米仍按 60 秒一包。",
+        )
+    ),
+    ChangelogEntry(
+        "1.3.34",
+        listOf(
+            "· 名称清理：英文桌面名改为 LensLink；新导出目录统一到 连镜，旧目录继续兼容读取。",
+            "· 文案：协议来源说明改用中性表述，保留必要开源署名；包名与应用标识不变，保证覆盖升级。",
+        )
+    ),
+    ChangelogEntry(
+        "1.3.33",
+        listOf(
+            "· 省电：PTP GPS 去掉每包 0x9523 全零清除，只发真实 41 字节负载；0x201D 按参数错误处理，不再当作相机忙重试。",
+            "· 省电：相机校时从每包拆出，连接后一次、之后每 30 分钟一次；GPS 改为移动超 30 米时 60 秒、静止时按设置至少 5 分钟。",
+            "· 省电：蓝牙 GPS 静止且 5 分钟内已写过就跳过，位移满 30 米才立即写；熄屏定位降到 120 秒 / 100 米，断开立即停止定位。",
+            "· 省电：Wi‑Fi 锁默认 FULL，取景与 PTP 原图/视频传输时才临时升级 LOW_LATENCY，退出立即降回。",
+            "· 省电：前台服务不再整场持有并续期 WakeLock，改为握手、GPS 推送、传输时 60–120 秒短锁；电池优化白名单只在用户点「去设置」时申请。",
+        )
+    ),
+    ChangelogEntry(
+        "1.3.32",
+        listOf(
+            "· 连接：自动连接改为扫描到相机即自动匹配，不再要求先有历史设备；后台巡检同样可直连第一台可用相机。",
+            "· 下载：自动下载按图片/视频格式与大小分别落盘，新拍一张回传一张；视频改为边下边写，支持仅保存视频缩略图。",
+            "· 保护文件：锁定统一改称「保护」；可导入相机全部保护文件或仅连接后新增；开启「导入前询问」时只在确有文件时询问，同一台未断线相机只问一次。",
+            "· 优化校准：不再常驻列出 C-1～C-9，点「导入预设 / 导入槽位 / 删除槽位」后才弹出槽位选择；移除「设为当前」和「从备份还原」。",
+            "· 资源：去掉顶部说明，LUT 与滤镜拆成两个导入按钮，并分别校验文件后缀。",
+            "· 图库：移除相机预读；「图库图片加载」关闭时只显示相机最新一批缩略图；新增「加载相机原图」，打开后点开相机照片即拉原图。",
+            "· GPS：导入时为没有定位的照片补手机当前坐标，已有定位不覆盖；新增「导入时选择地点」，可在导入时确认或手动修改坐标。",
+            "· 推送：删除蓝牙遥控与 Wi-Fi PTP 说明；蓝牙推送增加「立即推送一次」。",
+            "· 界面：快速预览在实体快门后也显示最新一张；设备页封面移到通用卡片最后；语言设置移入关于页。",
+            "· 关于：使用条款与开源许可改为分节条款式正文；图库查看器移除「细节查看 / 详情」入口。",
+        )
+    ),
     ChangelogEntry(
         "1.2.0",
         listOf(
@@ -2332,7 +2416,7 @@ private val CHANGELOG_ENTRIES = listOf(
         "1.0.0",
         listOf(
             "· 连镜第一个正式版本。",
-            "· 应用名、安装包与保存目录统一为「连镜」；旧版 Douk / LensLink 目录里的照片仍会在图库显示。",
+            "· 应用名、安装包与保存目录统一为「连镜」；旧版应用目录里的照片仍会在图库显示。",
             "· 预设格式升级为 lianjing-preset-v1，旧版 lenslink-preset-v1 预设仍可直接导入。",
             "· 看图页修复底部黑边、状态栏透底和 HDR 翻页闪帧；HDR 高光做了肩部压缩，减少过曝。",
             "· 内置 LUT 已全部移除，只使用用户自行导入的 LUT。",
@@ -2386,15 +2470,15 @@ private val CHANGELOG_ENTRIES = listOf(
         "0.0.142",
         listOf(
             "· 图库底部不再留出一大片空白，照片网格直接铺到悬浮底栏上方。",
-            "· 相机上给照片加锁后，不打开设置页也会在几秒内自动下载（取景时不打断取景）。",
-            "· 「相机内全部」导入前先比对手机上已有的文件，以前下过的锁定照片不会再重复下载。"
+            "· 相机上给照片设为保护后，不打开设置页也会在几秒内自动下载（取景时不打断取景）。",
+            "· 「相机内全部」导入前先比对手机上已有的文件，以前下过的保护照片不会再重复下载。"
         )
     ),
     ChangelogEntry(
         "0.0.141",
         listOf(
             "· 保护文件自动导入默认改为「相机内全部」，相机里已经锁好的照片连接后就会补齐。",
-            "· 已导入过的锁定照片跨会话自动跳过，不会每次连接重复下载。",
+            "· 已导入过的保护照片跨会话自动跳过，不会每次连接重复下载。",
             "· 自动下载与保护文件都保存到应用图库目录，拍完即在图库可见。"
         )
     ),
@@ -2402,8 +2486,8 @@ private val CHANGELOG_ENTRIES = listOf(
         "0.0.140",
         listOf(
             "· 修复自动下载：保存位置「应用相册」现在真正写进应用图库目录，拍完的照片立刻出现在图库。",
-            "· 修复下载保护文件：连接后自动导入锁定照片，任何页面都会弹导入确认。",
-            "· 自动导入改为持续巡检，机身里新加锁的照片会自动补导入。",
+            "· 修复下载保护文件：连接后自动导入保护照片，任何页面都会弹导入确认。",
+            "· 自动导入改为持续巡检，机身里新设为保护的照片会自动补导入。",
             "· 旧版下载到 LutCameraPro 目录的照片也会在图库显示。"
         )
     ),
@@ -2466,76 +2550,98 @@ private fun changelogFor(current: String): List<String> {
 
 /** 「开源许可」页正文：满足 CDDL / Apache-2.0 / BSD 的署名与源码可获取要求。完整清单见仓库 THIRD_PARTY_NOTICES.md */
 private val OPEN_SOURCE_LINES = listOf(
-    "连镜使用下列开源组件，各组件的版权归其作者所有，许可证原文随组件保留在仓库对应目录。本页只作署名与源码获取说明，不改变任何许可证条款。",
+    "开源组件与许可声明",
+    "生效日期：2026 年 12 月 1 日",
     "",
-    "一、RAW 解码",
-    "LibRaw 0.23.0 Snapshot202611：本项目选择 CDDL-1.0 许可，以源码形式随工程编译。",
-    "源码获取：https://github.com/4647luo/lianjing/tree/main/app/src/main/cpp/libraw",
-    "许可证原文：同目录下的 LICENSE.CDDL、LICENSE.LGPL 与 COPYRIGHT。你也可以按 LGPL-2.1 的条款使用该组件。",
-    "LibRaw-CMake（把 LibRaw 接入 CMake 的构建包装脚本）：BSD-3-Clause，源码在 app/src/main/cpp/libraw-cmake。",
+    "一、声明范围",
+    "连镜（下称「本应用」）在开发、构建与运行过程中使用了下列开源软件。相关著作权、专利权、商标权及其他权益归各组件权利人所有。本页用于说明署名、许可证与源码获取方式，不修改、不替代任何许可证条款；如本页与许可证原文存在冲突，以许可证原文为准。",
     "",
-    "二、界面与图像",
-    "Jetpack Compose（BOM 2024.12.01）、AndroidX Core KTX、Lifecycle、Activity Compose、Navigation Compose、ExifInterface、DocumentFile：Apache-2.0。",
-    "Coil 2.6.0、Telephoto 0.13.0、Haze 1.2.0、Material Icons Extended：Apache-2.0，均以 Gradle 依赖引用，未修改其源码。",
+    "二、RAW 解码与构建组件",
+    "1. LibRaw 0.23.0 Snapshot202611：本应用选择 CDDL-1.0 许可，以源码形式随工程编译。你也可以按 LGPL-2.1 的条款使用该组件。",
+    "  源码获取：https://github.com/4647luo/lianjing/tree/main/app/src/main/cpp/libraw",
+    "  许可证原文：同目录 LICENSE.CDDL、LICENSE.LGPL 与 COPYRIGHT。",
+    "2. LibRaw-CMake：BSD-3-Clause，用于把 LibRaw 接入 CMake 构建；源码位于 app/src/main/cpp/libraw-cmake。",
     "",
-    "三、网络与基础库",
-    "OkHttp 4.12.0、Gson 2.10.1、Timber 5.0.1、xLog 1.11.0、ACRA 5.11.4：Apache-2.0。",
+    "三、Android、界面与图像组件",
+    "1. AndroidX Core KTX、Lifecycle、Activity Compose、Navigation Compose、ExifInterface、DocumentFile、Jetpack Compose（BOM 2024.12.01）：Apache-2.0。",
+    "2. Coil 2.6.0、Telephoto 0.13.0、Haze 1.2.0、Material Icons Extended：Apache-2.0；均以 Gradle 依赖方式引用，未修改其源码。",
     "",
-    "四、许可证原文",
+    "四、网络与基础组件",
+    "OkHttp 4.12.0、Gson 2.10.1、Timber 5.0.1、xLog 1.11.0、ACRA 5.11.4：Apache-2.0，以 Gradle 依赖方式引用。",
+    "",
+    "五、许可证文本",
     "Apache-2.0：https://www.apache.org/licenses/LICENSE-2.0",
-    "BSD-3-Clause：见 app/src/main/cpp/libraw-cmake/LICENSE",
-    "CDDL-1.0 与 LGPL-2.1：见 app/src/main/cpp/libraw/LICENSE.CDDL、LICENSE.LGPL",
+    "BSD-3-Clause：app/src/main/cpp/libraw-cmake/LICENSE",
+    "CDDL-1.0 与 LGPL-2.1：app/src/main/cpp/libraw/LICENSE.CDDL、LICENSE.LGPL",
     "",
-    "五、商标",
-    "Nikon、Nikon Z、NIKKOR 等名称与标识归尼康株式会社及其权利人所有，本项目仅在说明兼容的相机型号时提及，与尼康株式会社没有任何关联、隶属、授权、赞助或背书关系。",
+    "六、无担保声明",
+    "上述开源组件均按「现状」提供，其权利人不对适用性、可销售性、无中断或不侵权作出明示或默示担保。本应用同样不对因使用这些组件而产生的间接损失承担责任。",
     "",
-    "完整组件清单与逐项许可判定见仓库根目录 THIRD_PARTY_NOTICES.md：",
+    "七、商标与第三方标识",
+    "Nikon、Nikon Z、NIKKOR 等名称与标识归尼康株式会社及其权利人所有。本应用仅在说明兼容相机型号时提及这些名称，与尼康株式会社不存在任何关联、隶属、授权、赞助或背书关系。界面中的相机照片由用户自行设置，不属于尼康官方素材。",
+    "",
+    "八、完整清单与联系方式",
+    "逐项组件、版本与许可证判定见仓库根目录 THIRD_PARTY_NOTICES.md：",
     "https://github.com/4647luo/lianjing/blob/main/THIRD_PARTY_NOTICES.md",
+    "如对署名或许可证有疑问，可通过「反馈与建议」或发送邮件至 $FEEDBACK_MAIL 联系我们。",
     ""
 )
 
 private val TERMS_LINES = listOf(
-    "一、关于本应用",
-    "「连镜」是一款非官方的第三方应用，用于连接尼康相机，提供图片回传、参数控制、实时取景与定位写入等功能。本应用为个人开发项目，免费提供，不含任何付费功能或广告。安装并使用本应用，即表示你已阅读、理解并同意本条款的全部内容。如果你不同意其中任何一条，请停止使用并卸载本应用。",
+    "连镜使用条款",
+    "生效日期：2026 年 12 月 1 日",
     "",
-    "二、相机连接与设备要求",
-    "1. 本应用通过 PTP/IP（15740 端口）与相机通信，也可以通过 USB PTP 或蓝牙与相机交互。相机端必须处于「连接至智能设备」或「连接至计算机」等对应模式，连接才可能建立。",
-    "2. 不同机型、不同固件支持的命令集与属性并不一致。部分机型在首次连接时需要应用控制授权，或只能进行有限的参数读取，这属于相机固件行为，不是应用故障。",
-    "3. 同一时间通常只能有一个客户端连接相机。如果你的相机已被其他设备（如官方传输应用）占用，请先断开那台设备再尝试连接。",
-    "4. 无线连接质量受相机热点、路由器、手机天线与现场电磁环境影响。连接中断、画面卡顿或传输变慢，不一定代表应用本身出错。",
+    "一、条款适用",
+    "本条款是你与连镜项目（下称「我们」）之间关于「连镜」应用（下称「本应用」）的完整约定。安装、启动或继续使用本应用，即表示你已阅读并同意本条款。如果你不同意其中任何内容，请停止使用并卸载本应用。",
     "",
-    "三、数据与隐私",
-    "1. 本应用不收集、不上传你的照片、相机序列号、位置信息或使用记录，也不包含统计埋点与第三方推广 SDK。",
-    "2. 应用产生的所有数据（回传的图片、导入的 LUT、运行日志、设置项）都保存在本机应用私有目录中，卸载应用时会一并删除。",
-    "3. 只有在你主动点「反馈与建议」时，应用才会调用系统邮件客户端，由你确认收件人与内容后自行发送。应用不会在后台自行发送任何信息。",
-    "4. 定位权限仅用于把坐标写入照片或推送给相机。关闭相关开关后，应用不会再获取位置。",
-    "5. 海拔补齐：当 GPS 与气压计都拿不到高度时，可按经纬度查询公开高程服务补海拔；该行为可在 GPS 设置里关闭，关闭后只用本机定位、气压计与本地缓存。",
+    "二、服务说明",
+    "1. 本应用是一款非官方的第三方相机工具，用于连接尼康相机，提供图片回传、参数控制、实时取景、优化校准与定位写入等功能。",
+    "2. 本应用免费提供，不含付费功能、广告或应用内购买。我们可能根据设备兼容性与使用反馈调整、增加或停止部分功能。",
+    "3. 本应用与尼康株式会社不存在关联、授权、赞助或背书关系。相机型号、固件与协议兼容性以实际连接结果为准。",
     "",
-    "四、照片与文件",
-    "1. 回传到手机的图片、在应用内进行的浏览与删除操作，均直接作用于相机存储卡或手机本地文件。删除相机内文件属于不可恢复操作，请在操作前自行确认。",
-    "2. 因相机断电、存储卡拔出、无线中断等原因造成的传输中断，可能出现不完整文件。本应用不保证任何一次传输都能完整成功。",
-    "3. 建议在重要拍摄任务前先做一次小批量回传测试，确认流程与你的相机、存储卡配合正常。",
+    "三、使用许可与限制",
+    "1. 我们授予你一项个人的、非独占的、不可转让的许可，用于在你自己拥有或有权控制的设备上安装和使用本应用。",
+    "2. 你不得对本应用进行反向工程、反编译、修改、出租、转售，或以本应用名义从事任何违法、侵权或误导性活动，但法律法规或开源许可证明确允许的除外。",
+    "3. 应用内展示的商标、界面设计与文档归各自权利人所有；未经书面许可，不得用于暗示官方认可或授权。",
     "",
-    "五、权限使用",
-    "网络权限用于与相机建立连接；定位权限用于写入或推送 GPS；蓝牙权限仅用于向相机推送定位；通知权限用于在蓝牙推送期间保持前台服务；文件与照片权限用于读取相机回传图片、导入 LUT 与导出日志；麦克风权限仅在监看页开启「音频电平」时采样环境声做参考电平，不录音、不上传。以上权限只在对应功能开启时使用。",
+    "四、相机与设备要求",
+    "1. 本应用通过 PTP/IP（15740 端口）、USB PTP 或蓝牙与相机通信。相机需处于「连接至智能设备」「连接至计算机」等对应模式，连接才可能建立。",
+    "2. 不同机型、固件支持的命令集与属性不同。首次连接可能需要机身授权，部分参数可能只读或不可用，这属于相机固件行为。",
+    "3. 同一时间通常只能有一个客户端连接相机。如相机已被官方应用或其他设备占用，请先断开后再试。",
+    "4. 无线连接质量受相机热点、路由器、手机天线与现场电磁环境影响。连接中断、画面卡顿或传输变慢不必然代表应用故障。",
     "",
-    "六、使用风险与免责",
-    "1. 本应用按「现状」提供，不对特定用途的适用性、无中断性或无错误作出明示或默示担保。",
-    "2. 在拍摄、传输、参数调整过程中因设备故障、网络异常、操作失误或固件差异导致的数据丢失、拍摄延误或其他损失，作者不承担责任。",
-    "3. 请勿在需要高度可靠性的场合（如商业交付、新闻现场）把本应用作为唯一的数据通路，建议同时保留相机存储卡内的原始文件。",
-    "4. 因用户违反当地法律法规使用本应用而产生的后果，由用户自行承担。",
+    "五、用户内容与隐私",
+    "1. 我们不会收集、上传或出售你的照片、相机序列号、位置信息、通讯录或使用记录，也不包含统计埋点与第三方广告 SDK。",
+    "2. 回传图片、导入的 LUT/滤镜、运行日志与设置项保存在本机应用私有目录；卸载应用时会一并删除。请自行保留相机存储卡中的原始文件。",
+    "3. 只有你主动点击「反馈与建议」时，应用才会调用系统邮件客户端，由你确认收件人、附件与正文后发送。应用不会在后台自行发送信息。",
+    "4. 定位权限仅用于把坐标写入照片或推送给相机；关闭相关开关后，应用不再获取位置。已有定位的照片默认保留原坐标，不覆盖。",
+    "5. 当 GPS 与气压计均无法提供海拔时，应用可按经纬度查询公开高程服务补海拔。该行为可在 GPS 设置中关闭，关闭后仅使用本机定位、气压计与本地缓存。",
     "",
-    "七、知识产权与商标",
-    "应用代码按 Apache-2.0 许可开源；「连镜」名称与应用图标仅用于标识本项目，不得用于暗示官方认可或授权。RAW 解码使用 LibRaw 0.23.0 Snapshot202611，按 CDDL-1.0 许可随包编译，完整源码随工程提供（https://github.com/4647luo/lianjing/tree/main/app/src/main/cpp/libraw）。尼康、Nikon、NIKKOR 等商标归尼康株式会社或其权利人所有，本应用仅在说明兼容性时提及，与尼康株式会社没有任何隶属、授权、赞助或背书关系。界面中的相机照片由用户自行设置，不代表尼康官方素材。",
+    "六、照片、文件与使用规范",
+    "1. 回传、浏览与删除操作可能直接作用于相机存储卡或手机本地文件。删除相机内文件通常不可恢复，请操作前自行确认。",
+    "2. 相机断电、存储卡拔出、无线中断或固件异常可能造成传输不完整。我们不对任何一次传输的完整性作保证。",
+    "3. 你应确保拍摄、传输与分享的内容不侵犯他人肖像权、著作权、隐私权或其他合法权益，并遵守所在地法律法规。",
+    "4. 重要拍摄任务前，建议先做一次小批量回传测试，并保留相机内的原始素材作为备份。",
     "",
-    "八、服务变更与终止",
-    "作者可能在不另行通知的情况下调整功能、修复问题或停止维护本项目。由于本应用不依赖任何在线服务，你已安装的版本不会因服务下线而立即失效。",
+    "七、第三方组件",
+    "本应用包含按开源许可证授权的第三方组件，具体清单、许可证与源码获取方式见「开源许可」。开源组件按「现状」提供，其权利人不对适用性、无中断性或无错误作出担保。",
     "",
-    "九、适用法律",
-    "本条款的解释与适用遵循中华人民共和国法律。若条款中的某一条被认定为无效，不影响其余条款的效力。",
+    "八、免责声明",
+    "1. 本应用按「现状」和「可用」状态提供。在适用法律允许的最大范围内，我们不对特定用途适用性、无中断运行、无错误或不侵权作出明示或默示担保。",
+    "2. 因设备故障、网络异常、操作失误、固件差异、存储卡损坏或不可抗力导致的拍摄延误、数据丢失、设备损坏或其他损失，我们不承担责任。",
+    "3. 请勿在需要高度可靠性的场合（如商业交付、新闻现场、医疗或安全关键场景）将本应用作为唯一的数据通路。",
     "",
-    "十、条款更新与联系方式",
-    "条款可能随功能调整而更新，更新后的内容会在应用内展示。如对本条款有疑问，可通过「反馈与建议」或发送邮件至 $FEEDBACK_MAIL 与作者联系。"
+    "九、责任限制",
+    "在适用法律允许的最大范围内，我们对因使用或无法使用本应用产生的间接损失、附带损失、惩罚性损失或利润损失不承担责任。若相关法律不允许排除上述责任，我们的责任以你为使用本应用实际支付的金额为限；本应用免费提供时为人民币 0 元。",
+    "",
+    "十、终止",
+    "你可以随时停止使用并卸载本应用。如你违反本条款或法律法规，我们可停止提供更新或支持。终止不影响终止前已产生的权利义务，也不影响开源许可证赋予你的权利。",
+    "",
+    "十一、条款更新",
+    "我们可能随功能、法规或安全要求更新本条款，更新后的版本会在应用内展示并标注生效日期。更新后继续使用本应用，视为你接受更新后的条款；如不接受，请停止使用。",
+    "",
+    "十二、适用法律与联系",
+    "本条款的解释与适用遵循中华人民共和国法律，不考虑冲突法规则。若某一条款被认定为无效或不可执行，不影响其余条款的效力。如对本条款有疑问，可通过「反馈与建议」或发送邮件至 $FEEDBACK_MAIL 联系我们。"
 )
 
 /** 关于类二级页共用的正文列表：统一放进一张高级材质卡，不再让文字直接铺在背景上 */
@@ -2550,17 +2656,30 @@ private fun InfoLines(lines: List<String>) {
                 if (line.isBlank()) {
                     Spacer(modifier = Modifier.height(4.dp))
                 } else {
-                    Text(line, fontSize = 13.sp, color = DoukColors.textSecondary, lineHeight = 20.sp)
+                    val heading = line.startsWith("版本 ") ||
+                        line.startsWith("生效日期") ||
+                        line == "连镜使用条款" ||
+                        line == "开源组件与许可声明" ||
+                        (line.length <= 28 && line.contains('、') &&
+                            line.substringBefore('、').all { it in "一二三四五六七八九十" })
+                    Text(
+                        line,
+                        fontSize = if (heading) 14.sp else 13.sp,
+                        fontWeight = if (heading) FontWeight.SemiBold else FontWeight.Normal,
+                        color = if (heading) DoukColors.textPrimary else DoukColors.textSecondary,
+                        lineHeight = if (heading) 21.sp else 20.sp
+                    )
                 }
             }
         }
     }
 }
 
-private fun gpsSummary(import: Boolean, ble: Boolean): String {
+private fun gpsSummary(import: Boolean, ble: Boolean, ptp: Boolean): String {
     val on = buildList {
         if (import) add("导入时补充")
         if (ble) add("蓝牙推送")
+        if (ptp) add("Wi‑Fi PTP 推送")
     }
     return on.joinToString(" / ").ifBlank { "蓝牙推送" }
 }
@@ -2593,13 +2712,16 @@ private fun feedbackSubject(issue: String): String {
     return if (brief.isBlank()) "连镜 反馈（$APP_VERSION）" else "连镜 反馈（$APP_VERSION）｜$brief"
 }
 
-/** 反馈邮件正文：用户填的问题描述放最前面，后面保留复现步骤模板。 */
-private fun feedbackBody(issue: String): String = buildString {
+/** 反馈邮件正文：自动识别信息放前面，下面是用户填的具体问题/建议与复现步骤。 */
+private fun feedbackBody(issue: String, meta: DoukDiagnostics.Meta): String = buildString {
     appendLine("版本：$APP_VERSION")
-    appendLine("设备：${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL}")
-    appendLine("系统：Android ${android.os.Build.VERSION.RELEASE} (SDK ${android.os.Build.VERSION.SDK_INT})")
+    appendLine("相机机型：${meta.cameraModel.ifBlank { "未连接相机 / 未识别到型号" }}")
+    appendLine("手机机型：${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL}")
+    appendLine("Android：${android.os.Build.VERSION.RELEASE} (SDK ${android.os.Build.VERSION.SDK_INT})")
+    appendLine("连接方式：${meta.connectionMode.ifBlank { "未连接" }}")
+    if (meta.protocolLabel.isNotBlank()) appendLine("协议档案：${meta.protocolLabel}")
     appendLine()
-    appendLine("【问题描述】")
+    appendLine("【具体问题｜建议】")
     appendLine(issue.trim().ifBlank { "（未填写）" })
     appendLine()
     appendLine("【复现步骤】")
@@ -2610,19 +2732,46 @@ private fun feedbackBody(issue: String): String = buildString {
     appendLine("【期望结果】")
     appendLine()
     appendLine("【补充说明】")
-    appendLine("（相机型号、连接方式 Wi‑Fi/USB/蓝牙、是否必现，有截图可以一起附上）")
+    appendLine("（是否必现、出错时间点；有截图可以一起附上）")
 }
 
-/** 反馈：拉邮件客户端，正文预填用户填写的问题描述与版本信息 */
-private fun sendFeedback(context: Context, issue: String) {
+/** 反馈：拉邮件客户端，正文预填自动识别的设备信息与用户填写的问题描述 */
+private fun sendFeedback(context: Context, issue: String, meta: DoukDiagnostics.Meta) {
     val intent = Intent(Intent.ACTION_SENDTO, Uri.parse("mailto:")).apply {
         putExtra(Intent.EXTRA_EMAIL, arrayOf(FEEDBACK_MAIL))
         putExtra(Intent.EXTRA_SUBJECT, feedbackSubject(issue))
-        putExtra(Intent.EXTRA_TEXT, feedbackBody(issue))
+        putExtra(Intent.EXTRA_TEXT, feedbackBody(issue, meta))
     }
     runCatching { context.startActivity(intent) }.onFailure {
         Toast.makeText(context, "没有找到邮件客户端，可手动发到 $FEEDBACK_MAIL", Toast.LENGTH_LONG).show()
     }
+}
+
+/** 反馈时自动带上的现场信息；没有连接相机时相机型号留空，由文案显示「未识别」。 */
+private fun diagnosticMeta(state: DoukState): DoukDiagnostics.Meta {
+    val usbOnly = state.usbConnected && !state.vm.isConnected
+    val camera = state.profile.model.takeIf { it != "—" && it.isNotBlank() }.orEmpty()
+    val connection = when {
+        state.vm.isConnected && state.usbConnected -> "Wi‑Fi + USB"
+        state.vm.isConnected -> state.wifiModeLabel
+        state.usbConnected -> "USB PTP"
+        state.connectMode == ConnectMode.BLUETOOTH -> "蓝牙（未建立 PTP）"
+        state.connectMode == ConnectMode.USB_PTP -> "USB PTP（未连接）"
+        state.connectMode == ConnectMode.WIFI_AP -> "Wi‑Fi · 相机热点（未连接）"
+        else -> "Wi‑Fi · 局域网（未连接）"
+    }
+    val protocol = if (usbOnly) state.usb.ptp.protocol.value else state.vm.ptpClient.protocol.value
+    // 断开后协议会复位成 GENERIC，未连接时不展示，避免把默认兜底误写成现场协议
+    val protocolLabel = when {
+        !state.vm.isConnected && !state.usbConnected -> ""
+        protocol.isGeneric -> "通用 PTP（${protocol.id}）"
+        else -> "${protocol.label}（${protocol.id}）"
+    }
+    return DoukDiagnostics.Meta(
+        cameraModel = camera,
+        connectionMode = connection,
+        protocolLabel = protocolLabel
+    )
 }
 
 /** 下载二级页里的一行「选项」：点开弹出单选，选完立刻落盘 */
@@ -2641,33 +2790,84 @@ private fun accuracyName(mode: String): String = when (mode) {
     else -> "均衡"
 }
 
-/** GPS 数据导入：三种附加方式 + 真实作用到蓝牙链路的推送间隔/定位精度/校时 */
+/** GPS：导入附带、蓝牙 GEO、Wi‑Fi/PTP 三条路径共用一套定位与间隔设置。 */
 @Composable
 private fun GpsPanel(
-    ble: com.lutcamera.lutcamerapro.network.nikon.ble.NikonBleGpsClient,
+    ble: com.lutcamera.lutcamerapro.network.nikon.ble.BleGpsClient,
+    vm: com.lutcamera.lutcamerapro.ui.screens.connect.nikon.NikonViewModel,
     onBack: () -> Unit
 ) {
     val context = LocalContext.current
     val sp = remember { context.getSharedPreferences("douk_nikon_ble", Context.MODE_PRIVATE) }
     var importAttach by remember { mutableStateOf(DoukPrefs.gpsAttachImport) }
+    var choosePlace by remember { mutableStateOf(DoukPrefs.gpsChoosePlaceOnImport) }
     var bleAttach by remember { mutableStateOf(DoukPrefs.gpsAttachBle) }
-    var onlineElev by remember { mutableStateOf(DoukPrefs.onlineElevationEnabled) }
+    var ptpAttach by remember { mutableStateOf(DoukPrefs.gpsAttachCamera) }
+    var ptpSyncTime by remember { mutableStateOf(DoukPrefs.gpsPtpSyncTime) }
     val masterOn = true
-    var interval by remember { mutableStateOf(ble.intervalMinutes.value) }
+    var interval by remember {
+        mutableStateOf(DoukPrefs.gpsPushIntervalMinutes.coerceIn(1, 60))
+    }
     var accuracy by remember { mutableStateOf(ble.locationAccuracy.value) }
     var syncTime by remember { mutableStateOf(ble.syncTime.value) }
     var pick by remember { mutableStateOf<GpsChoice?>(null) }
+    val ptpStatus = vm.ptpGpsStatus
+    val ptpLastPushText = if (ptpStatus.lastPushAt > 0L) {
+        java.text.SimpleDateFormat("MM-dd HH:mm", java.util.Locale.CHINA)
+            .format(java.util.Date(ptpStatus.lastPushAt))
+    } else "还没有成功推送"
+    val ptpAccuracyText = if (ptpStatus.lastAccuracyM > 0f) {
+        String.format(java.util.Locale.US, "±%.0f m", ptpStatus.lastAccuracyM)
+    } else "—"
+    val ptpAltitudeText = ptpStatus.lastAltitudeM?.let { alt ->
+        val src = ptpStatus.lastAltitudeSource.takeIf { it.isNotBlank() }
+        String.format(java.util.Locale.US, "%.0f m", alt) + if (src != null) "（$src）" else ""
+    } ?: "—"
+    val ptpClockText = when {
+        !ptpSyncTime -> "未开启"
+        ptpStatus.lastPushAt <= 0L -> "—"
+        ptpStatus.lastClockCode == 0 -> "—"
+        ptpStatus.lastClockCode == 0x2001 -> "已校准"
+        ptpStatus.lastClockCode == 0x2019 -> "相机忙，下次补校"
+        ptpStatus.lastClockCode == 0x201D -> "参数无效，未写入"
+        else -> "失败（0x${"%04X".format(ptpStatus.lastClockCode)}）"
+    }
+
+    var locationGranted by remember {
+        mutableStateOf(
+            ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) ==
+                PackageManager.PERMISSION_GRANTED ||
+                ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_COARSE_LOCATION) ==
+                PackageManager.PERMISSION_GRANTED
+        )
+    }
+    val locationPermission = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { grants ->
+        val granted = grants[Manifest.permission.ACCESS_FINE_LOCATION] == true ||
+            grants[Manifest.permission.ACCESS_COARSE_LOCATION] == true
+        if (granted) {
+            locationGranted = true
+            ptpAttach = true
+            vm.setPtpGpsEnabled(true)
+        } else {
+            ptpAttach = false
+            vm.setPtpGpsEnabled(false)
+            Toast.makeText(context, "没有定位权限，Wi‑Fi GPS 推送无法开启", Toast.LENGTH_SHORT).show()
+        }
+    }
 
     val intervalLabel = if (interval >= 60) "1 小时" else "$interval 分钟"
     val choices = listOf(
         GpsChoice(
             "推送间隔",
-            "连接相机期间，每隔多久向相机写一次当前位置",
+            "移动超过 30 米时自动 60 秒一包；静止时按这里的间隔推送，蓝牙与 Wi‑Fi PTP 共用",
             intervalLabel,
-            listOf("1 分钟", "2 分钟", "3 分钟", "5 分钟", "10 分钟", "20 分钟", "30 分钟", "1 小时")
+            listOf("1 分钟", "2 分钟", "3 分钟", "5 分钟", "10 分钟", "30 分钟", "1 小时")
         ) { v ->
             interval = if (v == "1 小时") 60 else v.substringBefore(" 分钟").toIntOrNull() ?: 5
             ble.setPushInterval(interval)
+            vm.setPtpGpsIntervalMinutes(interval)
         },
         GpsChoice(
             "定位精度",
@@ -2733,31 +2933,117 @@ private fun GpsPanel(
     }
 
     // 总开关与「蓝牙 GPS 附加」开关已按反馈移除：进到这个页面就是启用状态，
-    // 蓝牙推送跟着蓝牙链路自动走，只保留「导入图片时附加」一个选择。
+    // 蓝牙推送跟着蓝牙链路自动走；Wi‑Fi PTP 开关保留为用户显式选择。
     LaunchedEffect(Unit) {
         DoukPrefs.gpsEnabled = true
         DoukPrefs.gpsAttachBle = true
         bleAttach = true
         ble.setGpsEnabled(true)
+        ble.setPushInterval(interval)
+        vm.setPtpGpsIntervalMinutes(interval)
+        if (ptpAttach && !locationGranted) {
+            ptpAttach = false
+            vm.setPtpGpsEnabled(false)
+        }
     }
 
-    SettingsSubPage(title = "GPS 数据导入", onBack = onBack) {
+    SettingsSubPage(title = "GPS 定位", onBack = onBack) {
         SettingCard {
             SettingSwitchRow(
                 "导入图片时附加",
-                "把相机照片导入应用时补上手机坐标",
+                "把相机照片导入应用时补上手机坐标；照片本身已有定位就不覆盖",
                 importAttach
             ) { importAttach = it; DoukPrefs.gpsAttachImport = it }
+            SettingDivider()
+            SettingSwitchRow(
+                "导入时选择地点",
+                "导入前弹出地点确认，可改用手机当前定位或手动填写坐标",
+                choosePlace,
+                enabled = importAttach
+            ) { choosePlace = it; DoukPrefs.gpsChoosePlaceOnImport = it }
+        }
+
+        Spacer(modifier = Modifier.height(18.dp))
+        SectionTitle("推送设置")
+        SettingCard {
+            choices.forEachIndexed { index, choice ->
+                if (index > 0) SettingDivider()
+                SettingRow(choice.title, choice.subtitle, choice.current) { pick = choice }
+            }
+        }
+
+        Spacer(modifier = Modifier.height(18.dp))
+        SectionTitle("Wi‑Fi PTP 推送")
+        SettingCard {
+            SettingSwitchRow(
+                "连接 Wi‑Fi 时推送位置",
+                "连接相机 Wi‑Fi（连接至智能设备 / STA）后，通过 PTP 0x9523 把手机定位写进机身；不再每包先清空，也不依赖蓝牙",
+                ptpAttach
+            ) { checked ->
+                if (checked && !locationGranted) {
+                    locationPermission.launch(
+                        arrayOf(
+                            Manifest.permission.ACCESS_FINE_LOCATION,
+                            Manifest.permission.ACCESS_COARSE_LOCATION
+                        )
+                    )
+                } else {
+                    ptpAttach = checked
+                    vm.setPtpGpsEnabled(checked)
+                }
+            }
+            SettingDivider()
+            Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)) {
+                SettingInfoRow("推送时间", ptpLastPushText)
+                SettingInfoRow("定位精度", ptpAccuracyText)
+                SettingInfoRow("海拔", ptpAltitudeText)
+                SettingInfoRow("相机时间", ptpClockText)
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    ptpStatus.detail,
+                    fontSize = 12.sp,
+                    color = if (ptpStatus.phase ==
+                        com.lutcamera.lutcamerapro.network.nikon.gps.NikonPtpGpsScheduler.Phase.PAUSED
+                    ) DoukColors.accent else DoukColors.textSecondary,
+                    lineHeight = 18.sp
+                )
+                if (ptpStatus.lastError != null &&
+                    ptpStatus.phase != com.lutcamera.lutcamerapro.network.nikon.gps.NikonPtpGpsScheduler.Phase.SENT
+                ) {
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        ptpStatus.lastError,
+                        fontSize = 11.sp,
+                        color = DoukColors.textTertiary,
+                        lineHeight = 16.sp
+                    )
+                }
+            }
+            SettingDivider()
+            SettingSwitchRow(
+                "同时校准相机时间",
+                "连接后校一次，之后每 30 分钟校一次；关掉只写 GPS，不再每包发 0x952A",
+                ptpSyncTime,
+                enabled = ptpAttach
+            ) {
+                ptpSyncTime = it
+                vm.setPtpGpsSyncTime(it)
+            }
+            if (ptpAttach) {
+                SettingDivider()
+                SettingRow(
+                    "立即推送一次",
+                    if (ptpSyncTime) "手动触发一轮 GPS 写入；距离上次校时满 30 分钟才会先校时"
+                    else "手动触发一轮 GPS 写入（校时已关闭）；自动推送暂停后也可用它恢复",
+                    if (vm.isConnected) "立即" else "需连接",
+                    enabled = vm.isConnected
+                ) { vm.pushPtpGpsNow() }
+            }
         }
 
         Spacer(modifier = Modifier.height(18.dp))
         SectionTitle("蓝牙推送")
         SettingCard {
-            choices.forEachIndexed { index, choice ->
-                if (index > 0) SettingDivider()
-                SettingRow(choice.title, choice.subtitle, choice.current, enabled = masterOn) { pick = choice }
-            }
-            SettingDivider()
             SettingSwitchRow(
                 "同时校准相机时间",
                 "每次推送位置时把手机时间写入相机，避免 EXIF 时间偏差",
@@ -2768,29 +3054,27 @@ private fun GpsPanel(
                 ble.setSyncTime(it)
             }
             SettingDivider()
-            SettingSwitchRow(
-                "在线高程补海拔",
-                "缺海拔时按经纬度查询公开高程服务；关闭后只用 GPS、气压计与本地缓存",
-                onlineElev,
-                enabled = masterOn
+            SettingRow(
+                "立即推送一次",
+                "把手机当前定位通过蓝牙写入相机",
+                if (ble.phase.value == com.lutcamera.lutcamerapro.network.nikon.ble.BleGpsClient.Phase.READY)
+                    "立即" else "连接后",
+                enabled = ble.phase.value == com.lutcamera.lutcamerapro.network.nikon.ble.BleGpsClient.Phase.READY
             ) {
-                onlineElev = it
-                DoukPrefs.onlineElevationEnabled = it
+                val queued = ble.pushLocationNow()
+                Toast.makeText(
+                    context,
+                    if (queued) "已开始推送蓝牙定位" else "蓝牙还没连上，请先在设备页连接相机",
+                    Toast.LENGTH_SHORT
+                ).show()
             }
-        }
-
-        Spacer(modifier = Modifier.height(12.dp))
-        SectionTitle("蓝牙遥控怎么开")
-        SettingCard {
-            Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp)) {
+            SettingDivider()
+            Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp)) {
                 Text(
-                    "1. 相机菜单 → 网络 →「连接至智能设备」→「配对」，让机身停在等待连接的界面。\n" +
-                        "2. 支持 ML‑L7 的机型（如 Z50II / Z6III / Z8）也可从菜单进入「蓝牙遥控 / 遥控器配对」。\n" +
-                        "3. 回到设备页 → 蓝牙 →「扫描蓝牙相机」，选中相机后点「连接遥控」。\n" +
-                        "4. 配对成功后可按住快门、切换录像；蓝牙遥控与 GPS 推送共用链路，二者只能同时用一个。",
+                    "海拔补齐：本次定位没有高度时，自动按经纬度查询公开高程服务；不再单独提供开关。",
                     fontSize = 12.sp,
-                    color = DoukColors.textSecondary,
-                    lineHeight = 19.sp
+                    color = DoukColors.textTertiary,
+                    lineHeight = 17.sp
                 )
             }
         }
@@ -2821,14 +3105,7 @@ private fun GpsPanel(
             }
         }
 
-        Spacer(modifier = Modifier.height(12.dp))
-        Text(
-            "相机端需在菜单里开启「位置数据」并允许蓝牙写入；尼康没有开放 PTP/IP 的 GPS 写入口，所以位置只走蓝牙 GEO。高精度持续使用 GPS 更耗电；低功耗只用网络定位，室内也可用但精度较低。推送间隔在下一轮推送生效，定位精度在下次连接相机时生效。",
-            fontSize = 12.sp,
-            color = DoukColors.textTertiary,
-            lineHeight = 18.sp
-        )
-        Spacer(modifier = Modifier.height(30.dp))
+        Spacer(modifier = Modifier.height(120.dp))
     }
 }
 
@@ -2881,7 +3158,7 @@ private fun SettingsSubPage(
             Spacer(modifier = Modifier.height(DoukSpace.sm))
             content()
             // 底部留白：设置页外面压着底部 tab 栏，不留白最后几行会被挡住
-            Spacer(modifier = Modifier.height(96.dp))
+            Spacer(modifier = Modifier.height(124.dp))
         }
     }
 }
@@ -2922,6 +3199,28 @@ private fun SheetPrimaryButton(text: String, enabled: Boolean = true, onClick: (
             fontSize = 14.sp,
             fontWeight = FontWeight.SemiBold,
             color = if (enabled) Color.White else Color.White.copy(alpha = 0.55f)
+        )
+    }
+}
+
+/** 子页里的二级动作按钮：描边、与主按钮区分，避免两行实心色块抢焦点。 */
+@Composable
+private fun SheetSecondaryButton(text: String, enabled: Boolean = true, onClick: () -> Unit) {
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(percent = 50))
+            .background(DoukColors.accent.copy(alpha = if (enabled) 0.08f else 0.03f))
+            .border(1.dp, DoukColors.accent.copy(alpha = if (enabled) 0.55f else 0.2f), RoundedCornerShape(percent = 50))
+            .clickable(enabled = enabled, onClick = onClick)
+            .padding(vertical = 14.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text,
+            fontSize = 14.sp,
+            fontWeight = FontWeight.SemiBold,
+            color = DoukColors.accent.copy(alpha = if (enabled) 1f else 0.45f)
         )
     }
 }
@@ -3176,13 +3475,15 @@ private fun PresetExportPanel(
 @Composable
 private fun FeedbackPanel(
     onBack: () -> Unit,
-    onSaveDiagnostics: () -> Unit,
+    onSaveDiagnostics: (String) -> Unit,
     onSendMail: (Boolean, String) -> Unit
 ) {
     BackHandler(onBack = onBack)
+    var showSaveDialog by remember { mutableStateOf(false) }
     var showMailDialog by remember { mutableStateOf(false) }
     var attachLogs by remember { mutableStateOf(true) }
     var issue by remember { mutableStateOf("") }
+    var saveIssue by remember { mutableStateOf("") }
 
     SettingsSubPage(title = "反馈与建议", onBack = onBack) {
         Text(
@@ -3194,7 +3495,7 @@ private fun FeedbackPanel(
         Spacer(modifier = Modifier.height(16.dp))
         SettingCard {
             SettingRow("保存诊断日志", "生成 ZIP 存到手机，之后自己决定怎么发") {
-                onSaveDiagnostics()
+                showSaveDialog = true
             }
             SettingDivider()
             SettingRow(
@@ -3210,6 +3511,48 @@ private fun FeedbackPanel(
             lineHeight = 18.sp
         )
         Spacer(modifier = Modifier.height(30.dp))
+    }
+
+    if (showSaveDialog) {
+        AlertDialog(
+            onDismissRequest = { showSaveDialog = false },
+            title = { Text("保存诊断日志", color = DoukColors.textPrimary) },
+            text = {
+                Column {
+                    OutlinedTextField(
+                        value = saveIssue,
+                        onValueChange = { if (it.length <= 600) saveIssue = it },
+                        label = { Text("问题描述（可选）") },
+                        placeholder = { Text("例如：连上相机后点快门没反应，重启 App 仍然如此") },
+                        minLines = 3,
+                        maxLines = 6,
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = DoukShapes.cardSmall,
+                        supportingText = { Text("${saveIssue.length}/600 · 会写进诊断包 issue.txt") }
+                    )
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(
+                        "不填也能保存；填了的话，收到日志的人能直接看到现场问题。",
+                        fontSize = 12.sp,
+                        color = DoukColors.textTertiary,
+                        lineHeight = 18.sp
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showSaveDialog = false
+                        onSaveDiagnostics(saveIssue.trim())
+                    }
+                ) { Text("保存", color = DoukColors.accent) }
+            },
+            dismissButton = {
+                TextButton(onClick = { showSaveDialog = false }) {
+                    Text("取消", color = DoukColors.textTertiary)
+                }
+            }
+        )
     }
 
     if (showMailDialog) {
@@ -3282,7 +3625,9 @@ private fun AboutPanel(
     onChangelog: () -> Unit,
     onFeedback: () -> Unit,
     onTerms: () -> Unit,
-    onDonate: () -> Unit
+    onDonate: () -> Unit,
+    language: String,
+    onLanguage: () -> Unit
 ) {
     BackHandler(onBack = onBack)
     // 权限说明已经从「通用」搬到关于里，仍然是一个独立全屏页
@@ -3317,7 +3662,7 @@ private fun AboutPanel(
             }
             Spacer(modifier = Modifier.height(12.dp))
             Text(
-                "除可关闭的在线高程查询外，以上权限只在对应功能开启时使用，数据不上传到任何服务器。",
+                "除在线高程查询外，以上权限只在对应功能开启时使用，数据不上传到任何服务器。",
                 fontSize = 12.sp,
                 color = DoukColors.textTertiary
             )
@@ -3368,7 +3713,7 @@ private fun AboutPanel(
                     contentAlignment = Alignment.Center
                 ) {
                     Image(
-                        painter = painterResource(id = R.drawable.douk_app_icon),
+                        painter = painterResource(id = R.drawable.lenslink_app_icon),
                         contentDescription = "连镜",
                         modifier = Modifier.fillMaxSize(),
                         contentScale = ContentScale.Crop
@@ -3385,6 +3730,8 @@ private fun AboutPanel(
                 SettingRow("检查更新", "从 GitHub 检查最新版本") { onCheckUpdate() }
                 SettingDivider()
                 SettingRow("更新日志", "只看当前版本及以后") { onChangelog() }
+                SettingDivider()
+                SettingRow("语言设置", "中文 / English", language) { onLanguage() }
                 SettingDivider()
                 SettingRow("反馈与建议", "保存日志或发邮件给作者") { onFeedback() }
                 SettingDivider()
@@ -3519,6 +3866,30 @@ private fun SettingRow(
 }
 
 @Composable
+private fun SettingInfoRow(title: String, value: String) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 5.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            title,
+            style = DoukType.caption,
+            color = DoukColors.textSecondary,
+            modifier = Modifier.weight(1f)
+        )
+        Text(
+            value,
+            style = DoukType.caption,
+            color = DoukColors.textPrimary,
+            textAlign = androidx.compose.ui.text.style.TextAlign.End,
+            modifier = Modifier.weight(1.4f)
+        )
+    }
+}
+
+@Composable
 private fun SettingSwitchRow(
     title: String,
     subtitle: String,
@@ -3572,4 +3943,7 @@ private fun Context.findActivity(): Activity? {
     }
     return ctx as? Activity
 }
+
+
+
 

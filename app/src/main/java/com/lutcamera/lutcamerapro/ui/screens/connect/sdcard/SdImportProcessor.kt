@@ -111,7 +111,7 @@ object SdImportProcessor {
             val values = ContentValues().apply {
                 put(MediaStore.Images.Media.DISPLAY_NAME, fileName)
                 put(MediaStore.Images.Media.MIME_TYPE, "image/x-raw")
-                put(MediaStore.Images.Media.RELATIVE_PATH, "DCIM/LutCamera_RAW")
+                put(MediaStore.Images.Media.RELATIVE_PATH, "DCIM/连镜/RAW")
                 put(MediaStore.Images.Media.IS_PENDING, 1)
             }
 
@@ -142,7 +142,7 @@ object SdImportProcessor {
             val values = ContentValues().apply {
                 put(MediaStore.Images.Media.DISPLAY_NAME, finalName)
                 put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
-                put(MediaStore.Images.Media.RELATIVE_PATH, "DCIM/LutCamera")
+                put(MediaStore.Images.Media.RELATIVE_PATH, "DCIM/连镜")
                 put(MediaStore.Images.Media.IS_PENDING, 1)
             }
 
@@ -171,7 +171,7 @@ object SdImportProcessor {
             val values = ContentValues().apply {
                 put(MediaStore.Images.Media.DISPLAY_NAME, fileName)
                 put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
-                put(MediaStore.Images.Media.RELATIVE_PATH, "DCIM/LutCamera")
+                put(MediaStore.Images.Media.RELATIVE_PATH, "DCIM/连镜")
                 put(MediaStore.Images.Media.IS_PENDING, 1)
             }
 

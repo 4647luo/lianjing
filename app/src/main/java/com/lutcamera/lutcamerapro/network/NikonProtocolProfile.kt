@@ -13,7 +13,10 @@ package com.lutcamera.lutcamerapro.network
  * 否则宁可不加。
  */
 enum class TransferPolicy {
-    /** 按需发 0x9010，成功/不支持都继续读列表（当前通用行为）。 */
+    /**
+     * 按需发 0x9010。当前实现因 Z 6Ⅱ 日志实证的「超时后响应错位」已全局停发，
+     * 这个值只保留档案语义，方便以后有真机证据时单独放开某台机型。
+     */
     AUTO,
 
     /** 空参数 0x9010 实测被拒（0x2006），直接跳过，不占队列。 */
@@ -43,7 +46,21 @@ data class NikonProtocolProfile(
     val fastStorageHandles: Boolean = true,
     /** 依据：哪台机、什么固件、什么日志/抓包得出的结论。 */
     val note: String = ""
-)
+) {
+    /** 是否就是通用档案：界面/诊断用它区分「专用协议」和「按通用走」。 */
+    val isGeneric: Boolean get() = id == NikonProtocols.GENERIC.id
+
+    /** 取景循环从哪条命令开始，避免两个客户端各写一份。 */
+    val firstLiveViewOpcode: Int
+        get() = when (liveViewFrame) {
+            LiveViewFrameOp.LEGACY_ONLY -> 0x9203
+            LiveViewFrameOp.EX_THEN_LEGACY -> 0x9428
+        }
+
+    /** 档案是否允许尝试 0x9428；LEGACY_ONLY 的机身不升级命令，免得反复被拒。 */
+    val allowsExtendedLiveView: Boolean
+        get() = liveViewFrame == LiveViewFrameOp.EX_THEN_LEGACY
+}
 
 object NikonProtocols {
 
@@ -52,7 +69,7 @@ object NikonProtocols {
         id = "generic",
         label = "通用尼康 PTP",
         tokens = emptyList(),
-        note = "未登记机型：按当前已验证的通用路径执行（0x9010 按需、0x9428 优先、失败回落）"
+        note = "未登记机型：按当前已验证的通用路径执行（0x9010 已因错位风险全局停发、0x9428 优先并失败回落 0x9203、先试全域句柄）"
     )
 
     private val profiles: List<NikonProtocolProfile> = listOf(
@@ -65,38 +82,54 @@ object NikonProtocols {
         ),
         NikonProtocolProfile(
             id = "dslr-usb",
-            label = "D6 / D780（单反，USB PTP）",
-            tokens = listOf("d6", "d780"),
+            label = "D6 / D780 / D810 / D850（单反，USB PTP）",
+            tokens = listOf("d6", "d780", "d810", "d850"),
             liveViewFrame = LiveViewFrameOp.LEGACY_ONLY,
-            note = "单反没有 0x9428（GetLiveViewImageEx）；USB PTP 取景只认 0x9203"
+            note = "单反没有 0x9428（GetLiveViewImageEx）；USB PTP 取景只认 0x9203。D810/D850 的 RAW/JPEG 组合码也不同"
         ),
         NikonProtocolProfile(
             id = "nikon1",
             label = "Nikon 1 / COOLPIX 老机身",
             tokens = listOf("j5", "j4", "j3", "s2", "s1", "aw1", "coolpix", "p900", "p7800"),
             liveViewFrame = LiveViewFrameOp.LEGACY_ONLY,
+            fastStorageHandles = false,
             note = "一代无线栈机型不实现 0x9428；取景与句柄请求都按最保守路径走"
         )
     )
 
-    /** 机型名归一：`Z 6_2 · V1.70` → `z62v170`。 */
-    private fun normalize(model: String): String =
-        model.lowercase()
+    /** 罗马数字写法 → PTP 数字写法。必须长别名先匹配，避免 `z6ii` 抢走 `z6iii`。 */
+    private val romanAliases = listOf(
+        "z50ii" to "z502",
+        "z5iic" to "z52",
+        "z5ii" to "z52",
+        "z6iii" to "z63",
+        "z6ii" to "z62",
+        "z7ii" to "z72"
+    )
+
+    /** 机型名归一：`Z 6_2 · V1.70` → `z62v170`，`Z50II` → `z502`。 */
+    private fun normalize(model: String): String {
+        var key = model.lowercase()
             .removePrefix("nikon")
             .filter { it.isLetterOrDigit() }
+        romanAliases.sortedByDescending { it.first.length }
+            .firstOrNull { (alias, _) -> key.contains(alias) }
+            ?.let { (alias, id) -> key = key.replace(alias, id) }
+        return key
+    }
 
     /**
      * 片段匹配必须落在数字边界上，否则 `z5` 会把 `z50`、`z502` 抢走，
-     * `d6` 会把 `d610`、`d6` 与 `d600` 混在一起。
+     * `d6` 会把 `d610`、`d600` 混在一起。
+     *
+     * 只检查 token 后面的字符：`Nikon 1 J5` 归一成 `1j5`，`j5` 前面是系列号 `1`，
+     * 不应该因此漏掉这台机器；真正会认错机型的是后面紧跟数字的情况。
      */
     private fun containsToken(key: String, token: String): Boolean {
         var start = key.indexOf(token)
         while (start >= 0) {
-            val before = if (start > 0) key[start - 1] else null
             val after = if (start + token.length < key.length) key[start + token.length] else null
-            val beforeOk = before == null || !before.isDigit()
-            val afterOk = after == null || !after.isDigit()
-            if (beforeOk && afterOk) return true
+            if (after == null || !after.isDigit()) return true
             start = key.indexOf(token, start + 1)
         }
         return false

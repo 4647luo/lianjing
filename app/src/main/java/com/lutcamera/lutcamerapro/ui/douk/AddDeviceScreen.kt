@@ -58,7 +58,8 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.lutcamera.lutcamerapro.network.nikon.ble.NikonBleGpsClient
+import com.lutcamera.lutcamerapro.network.NikonProtocols
+import com.lutcamera.lutcamerapro.network.nikon.ble.BleGpsClient
 
 @Composable
 fun AddDeviceScreen(
@@ -260,7 +261,7 @@ fun AddDeviceScreen(
             ) {
                 val busy = when (selectedMode) {
                     ConnectMode.USB_PTP -> false
-                    ConnectMode.BLUETOOTH -> blePhase == NikonBleGpsClient.Phase.SCANNING
+                    ConnectMode.BLUETOOTH -> blePhase == BleGpsClient.Phase.SCANNING
                     else -> state.isPairing
                 }
                 if (busy) {
@@ -285,8 +286,7 @@ fun AddDeviceScreen(
                 }
             }
 
-            // AP 直连的配套动作：搜不到相机（多半是手机还没连上相机热点）时，
-            // 由应用直接把手机接到相机热点，省掉跳系统设置那一步。
+            // AP 直连的配套动作：推荐走系统 Wi‑Fi；应用内加入只作为不想跳设置的备用路径。
             if (selectedMode == ConnectMode.WIFI_AP) {
                 Spacer(modifier = Modifier.height(10.dp))
                 Button(
@@ -303,7 +303,7 @@ fun AddDeviceScreen(
                     )
                     Spacer(modifier = Modifier.size(8.dp))
                     Text(
-                        "连接相机热点（备用）",
+                        "连接相机热点",
                         color = DoukColors.textPrimary,
                         fontSize = 14.sp,
                         fontWeight = FontWeight.SemiBold
@@ -311,7 +311,7 @@ fun AddDeviceScreen(
                 }
                 Spacer(modifier = Modifier.height(6.dp))
                 Text(
-                    "手机还没连上相机 Wi‑Fi 时用这个：点一下直接加入相机热点，不用去系统设置里手动连。",
+                    "推荐先在系统 Wi‑Fi 里连上相机热点，再回来点「搜索相机设备」。应用内直接加入只作备用，部分系统会把无外网热点收回。",
                     fontSize = 11.sp,
                     color = DoukColors.textTertiary,
                     lineHeight = 16.sp
@@ -466,7 +466,7 @@ fun AddDeviceScreen(
                         Spacer(modifier = Modifier.height(6.dp))
                         Text(bleDetail, fontSize = 12.sp, color = DoukColors.warning, lineHeight = 18.sp)
                     }
-                    if (blePhase == NikonBleGpsClient.Phase.READY) {
+                    if (blePhase == BleGpsClient.Phase.READY) {
                         Spacer(modifier = Modifier.height(6.dp))
                         Text(
                             "已推送 $blePushCount 次${if (bleLocation.isNotBlank()) " · $bleLocation" else ""}",
@@ -591,7 +591,7 @@ fun AddDeviceScreen(
             // 连接中显示进度，失败后把原因留在界面上并给「重试」。
             // 旧实现只在 isConnecting 期间显示一行进度，失败瞬间 isConnecting 变 false，
             // 提示跟着一起消失 —— 用户体感就是「点一下什么都没发生」。现在失败原因常驻，
-            // 直到用户重试或翻过这一页，和 Imaging Console 失败后直接摊开原因一致。
+            // 直到用户重试或翻过这一页，失败原因一直留在界面上。
             val failed = !state.isConnected && !state.isConnecting &&
                 (state.connectionStage.startsWith("连接失败") || state.lastHint.startsWith("连接失败"))
             val shownHint = when {
@@ -808,7 +808,7 @@ private fun ConnectionHint(mode: ConnectMode, spec: NikonModelSpec.Spec?) {
             title = "推荐 Wi-Fi AP 的机型",
             models = NikonModelSpec.secondNames,
             primary = "Wi-Fi AP（推荐）：设定菜单 → 连接至智能设备 → Wi-Fi 连接 → 手机连上相机 Wi-Fi → 回应用匹配",
-            secondary = "Wi-Fi STA：相机连同一个 Wi-Fi 或手机热点 → 设定菜单 → 连接至 PC（类型选「照相机控制」）（不推荐）",
+            secondary = "Wi-Fi STA：相机连同一个 Wi-Fi 或手机热点 → 设定菜单 → 连接至 PC（类型选「照相机控制」）；相机端只给电脑受限会话，可读图但不能删除/写入/推 GPS",
             highlight = spec?.gen == NikonModelSpec.Gen.SECOND
         )
 
@@ -897,6 +897,14 @@ private fun RecognizedModelCard(model: String, spec: NikonModelSpec.Spec?) {
                 lineHeight = 16.sp
             )
         }
+        val protocol = NikonProtocols.of(model)
+        Spacer(modifier = Modifier.height(4.dp))
+        Text(
+            text = if (protocol.isGeneric) "协议：通用 PTP"
+            else "协议：${protocol.label}",
+            fontSize = 11.sp,
+            color = DoukColors.textTertiary
+        )
     }
 }
 
@@ -915,3 +923,4 @@ private fun blePermissions(): Array<String> = if (Build.VERSION.SDK_INT >= Build
 } else {
     arrayOf(Manifest.permission.ACCESS_FINE_LOCATION)
 }
+

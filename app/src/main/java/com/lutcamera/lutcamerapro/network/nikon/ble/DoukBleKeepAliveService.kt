@@ -9,11 +9,9 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
-import android.os.Build
-import android.os.Handler
 import android.os.IBinder
-import android.os.Looper
 import android.os.PowerManager
+import android.os.SystemClock
 import android.provider.Settings
 import com.lutcamera.lutcamerapro.MainActivity
 
@@ -22,24 +20,17 @@ import com.lutcamera.lutcamerapro.MainActivity
  *
  * 尼康的智能设备模式在相机休眠后仍会接受位置写入，但 Android 会把后台进程冻结；
  * Wi‑Fi / USB 的 PTP 长连接同样怕进程被回收。前台服务把同一进程钉住，
- * [NikonBleGpsClient]、[NikonBleRemoteClient] 和 PTP 心跳都能继续跑。
+ * [BleGpsClient]、[NikonBleRemoteClient] 和 PTP 心跳都能继续跑。
  * 这个服务本身不持有连接，只负责把进程钉在当前状态。
  *
- * 除了前台服务，这里还拿一把 PARTIAL_WAKE_LOCK：前台服务只提高进程优先级，
- * 不保证 CPU 在深度休眠时继续调度 BLE 回调和定位；熄屏后相机断开、定位停更
- * 多数是 CPU 被挂起导致的。WakeLock 只在本服务存活期间持有，停止连接立即释放。
+ * 前台服务只提高进程优先级，不保证 CPU 在深度休眠时继续调度。旧版在这里
+ * 长期持有 PARTIAL_WAKE_LOCK（15 分钟、10 分钟续期），只要任一路连接在线，
+ * 熄屏后 CPU 也很难睡。现在改成按场景的 60–120 秒短锁：握手、GPS 推送、
+ * PTP 大文件传输时由调用方申请，结束自然超时释放；默认不申请电池优化白名单。
  */
 class DoukBleKeepAliveService : Service() {
 
-    private var wakeLock: PowerManager.WakeLock? = null
     private var latestText: String = "正在保持相机连接"
-    private val renewHandler = Handler(Looper.getMainLooper())
-    private val renewRunnable = object : Runnable {
-        override fun run() {
-            renewWakeLock()
-            renewHandler.postDelayed(this, RENEW_INTERVAL_MS)
-        }
-    }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -54,14 +45,16 @@ class DoukBleKeepAliveService : Service() {
         )
         channel.description = "保持蓝牙 GPS、蓝牙遥控或 Wi‑Fi / USB 相机连接不被系统冻结"
         manager.createNotificationChannel(channel)
-        acquireWakeLock()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         latestText = intent?.getStringExtra(EXTRA_TEXT) ?: latestText
+        val holdMs = intent?.getLongExtra(EXTRA_BRIEF_WAKELOCK_MS, 0L) ?: 0L
+        if (holdMs > 0L) {
+            holdBriefWakeLock(this, holdMs, "前台服务启动窗口")
+        }
         val notification = buildNotification(latestText)
         startForeground(NOTIFICATION_ID, notification)
-        acquireWakeLock()
         return START_STICKY
     }
 
@@ -79,42 +72,9 @@ class DoukBleKeepAliveService : Service() {
     }
 
     override fun onDestroy() {
-        releaseWakeLock()
+        releaseBriefWakeLock()
         super.onDestroy()
         stopForeground(STOP_FOREGROUND_REMOVE)
-    }
-
-    private fun acquireWakeLock() {
-        if (wakeLock?.isHeld == true) return
-        runCatching {
-            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
-            val lock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "LianJing:KeepAlive")
-            lock.setReferenceCounted(false)
-            // 带超时持有，避免服务异常退出后留下永久 WakeLock；服务存活期间由定时光标续期。
-            lock.acquire(WAKE_LOCK_TIMEOUT_MS)
-            wakeLock = lock
-            renewHandler.removeCallbacks(renewRunnable)
-            renewHandler.postDelayed(renewRunnable, RENEW_INTERVAL_MS)
-        }
-    }
-
-    /** setReferenceCounted(false) 下重复 acquire 无效，只能先释放再拿一次来刷新超时。 */
-    private fun renewWakeLock() {
-        val lock = wakeLock
-        if (lock == null) {
-            acquireWakeLock()
-            return
-        }
-        runCatching {
-            if (lock.isHeld) lock.release()
-            lock.acquire(WAKE_LOCK_TIMEOUT_MS)
-        }
-    }
-
-    private fun releaseWakeLock() {
-        renewHandler.removeCallbacks(renewRunnable)
-        runCatching { wakeLock?.takeIf { it.isHeld }?.release() }
-        wakeLock = null
     }
 
     private fun buildNotification(text: String): Notification {
@@ -143,11 +103,12 @@ class DoukBleKeepAliveService : Service() {
         private const val CHANNEL_ID = "douk_ble_gps"
         private const val NOTIFICATION_ID = 1201
         const val EXTRA_TEXT = "text"
+        const val EXTRA_BRIEF_WAKELOCK_MS = "brief_wakelock_ms"
 
-        /** WakeLock 单次持有上限，作为异常场景的兜底。 */
-        private const val WAKE_LOCK_TIMEOUT_MS = 15L * 60 * 1000
-        /** 续期间隔要明显小于超时，保证正常使用不会掉锁。 */
-        private const val RENEW_INTERVAL_MS = 10L * 60 * 1000
+        private const val MIN_BRIEF_WAKE_MS = 60_000L
+        private const val MAX_BRIEF_WAKE_MS = 120_000L
+        private var briefWakeLock: PowerManager.WakeLock? = null
+        private var briefWakeLockAt = 0L
 
         fun start(context: Context, text: String) {
             val intent = Intent(context, DoukBleKeepAliveService::class.java)
@@ -156,6 +117,39 @@ class DoukBleKeepAliveService : Service() {
             runCatching {
                 context.startForegroundService(intent)
             }
+        }
+
+        /**
+         * 60–120 秒的手持窗口：BLE 握手、GPS 推送、PTP 大文件传输时调用。
+         * 不长期续期；同一进程里重复调用会按最后一次事件重新计时。
+         */
+        @Synchronized
+        fun holdBriefWakeLock(context: Context, durationMs: Long = 90_000L, reason: String = "") {
+            val ms = durationMs.coerceIn(MIN_BRIEF_WAKE_MS, MAX_BRIEF_WAKE_MS)
+            val now = SystemClock.elapsedRealtime()
+            runCatching {
+                val pm = context.applicationContext.getSystemService(Context.POWER_SERVICE) as? PowerManager
+                    ?: return
+                val existing = briefWakeLock
+                // 半窗口内重复事件只算一次，避免每拍 TIME/GEO 都把锁从头续满。
+                if (existing?.isHeld == true && now - briefWakeLockAt < ms / 2) return
+                if (existing?.isHeld == true) existing.release()
+                val lock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "LianJing:Brief")
+                lock.setReferenceCounted(false)
+                lock.acquire(ms)
+                briefWakeLock = lock
+                briefWakeLockAt = now
+                com.lutcamera.lutcamerapro.log.DoukLog.i(
+                    "KeepAlive", "BRIEF_WAKE", "reason" to reason, "ms" to ms
+                )
+            }
+        }
+
+        @Synchronized
+        private fun releaseBriefWakeLock() {
+            runCatching { briefWakeLock?.takeIf { it.isHeld }?.release() }
+            briefWakeLock = null
+            briefWakeLockAt = 0L
         }
 
         fun stop(context: Context) {
@@ -169,8 +163,8 @@ class DoukBleKeepAliveService : Service() {
         }
 
         /**
-         * 申请电池优化白名单。部分 ROM 没有这个系统弹窗，会直接抛 ActivityNotFound；
-         * 这时退回到应用详情页，让用户手动把「省电策略」改成「无限制」。
+         * 用户主动点「去设置」时才申请电池优化白名单；连接相机、启动服务时都不自动弹。
+         * 部分 ROM 没有这个系统弹窗，会直接抛 ActivityNotFound；这时退回应用详情页。
          */
         @SuppressLint("BatteryLife")
         fun requestIgnoreBatteryOptimizations(context: Context) {
@@ -191,6 +185,8 @@ class DoukBleKeepAliveService : Service() {
         }
 
         fun formatBatteryStatus(context: Context): String =
-            if (isBatteryOptimizationIgnored(context)) "已加入电池优化白名单" else "未加入，熄屏后可能被系统冻结"
+            if (isBatteryOptimizationIgnored(context)) "已加入电池优化白名单"
+            else "未加入；默认不申请，只有你点「去设置」才会加"
     }
 }
+

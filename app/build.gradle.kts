@@ -1,4 +1,4 @@
-import java.io.FileInputStream
+﻿import java.io.FileInputStream
 import java.util.Properties
 
 plugins {
@@ -49,8 +49,8 @@ android {
         minSdk = 29
         // 回退到 34
         targetSdk = 34
-        versionCode = 161
-        versionName = "1.3.17"
+        versionCode = 181
+        versionName = "1.3.37"
 
         // 手机端只打包 arm64；LibRaw 静态库按 ABI 单独编译，减少构建时间和包体。
         ndk {
@@ -181,4 +181,5 @@ dependencies {
     debugImplementation("androidx.compose.ui:ui-tooling")
     debugImplementation("androidx.compose.ui:ui-test-manifest")
 }
+
 

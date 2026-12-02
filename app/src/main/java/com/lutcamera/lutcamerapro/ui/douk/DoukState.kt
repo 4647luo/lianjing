@@ -22,10 +22,10 @@ import com.lutcamera.lutcamerapro.network.CameraLanProbe
 import com.lutcamera.lutcamerapro.network.LiveViewQuality
 import com.lutcamera.lutcamerapro.network.NikonGeneration
 import com.lutcamera.lutcamerapro.network.NikonPtpClient
-import com.lutcamera.lutcamerapro.network.PtpIpDiscovery
+import com.lutcamera.lutcamerapro.network.PtpDiscovery
 import com.lutcamera.lutcamerapro.network.SoftApDetector
 import com.lutcamera.lutcamerapro.network.UsbPtpClient
-import com.lutcamera.lutcamerapro.network.nikon.ble.NikonBleGpsClient
+import com.lutcamera.lutcamerapro.network.nikon.ble.BleGpsClient
 import com.lutcamera.lutcamerapro.network.nikon.ble.NikonBleRemoteClient
 import com.lutcamera.lutcamerapro.ui.screens.connect.nikon.NikonViewModel
 import com.lutcamera.lutcamerapro.ui.screens.connect.nikon.WirelessSubMode
@@ -164,7 +164,7 @@ private fun decodeParamGroups(saved: String, defaults: List<ParamCardGroup>): Li
 class DoukState(
     val vm: NikonViewModel,
     val usb: DoukUsbConnector,
-    val ble: NikonBleGpsClient,
+    val ble: BleGpsClient,
     val bleRemote: NikonBleRemoteClient
 ) {
 
@@ -241,8 +241,14 @@ class DoukState(
      */
     var lanFound by mutableStateOf<List<CameraLanProbe.Found>>(emptyList())
     var lanScanning by mutableStateOf(false)
-    /** 连接后自动导入锁定照片前的询问弹窗 */
+    /** 连接后自动导入保护文件前的询问弹窗 */
     var lockedImportPrompt by mutableStateOf(false)
+        private set
+    /** 本次连接是否已经问过 / 用户是否允许本次连接继续自动导入；断开后重置。 */
+    private var lockedPromptShownForSession = false
+    private var lockedImportAllowedForSession = false
+    private var lockedProbeJob: Job? = null
+    var lockedPromptCount by mutableStateOf(0)
         private set
     var lanScanProgress by mutableStateOf("")
 
@@ -1267,11 +1273,11 @@ class DoukState(
             while (isActive) {
                 delay(deviceWatchdogMs)
                 if (isConnected || isConnecting || vm.ptpClient.hasConnection || usbConnected) continue
-                if (ble.phase.value == com.lutcamera.lutcamerapro.network.nikon.ble.NikonBleGpsClient.Phase.READY) continue
+                if (ble.phase.value == com.lutcamera.lutcamerapro.network.nikon.ble.BleGpsClient.Phase.READY) continue
                 if (lanScanning) continue
                 if (connectMode == ConnectMode.BLUETOOTH) {
                     // 蓝牙模式：只是把扫描轮起来（READY/CONNECTING 时 startScan 自己会忽略）
-                    if (ble.phase.value == com.lutcamera.lutcamerapro.network.nikon.ble.NikonBleGpsClient.Phase.IDLE) {
+                    if (ble.phase.value == com.lutcamera.lutcamerapro.network.nikon.ble.BleGpsClient.Phase.IDLE) {
                         withContext(Dispatchers.Main) { ble.startScan() }
                     }
                     continue
@@ -1280,8 +1286,7 @@ class DoukState(
                 val known = DoukPrefs.knownDevices()
                 // 开关关掉时不做后台短扫：手动打开设备页点「搜索」仍然正常扫，
                 // 但没必要每隔 5 秒把 Wi‑Fi 模块和相机都叫醒。
-                if (!DoukPrefs.autoConnectKnown || known.isEmpty()) continue
-                // 【写死 IP】AP 模式（手机连着相机热点）下跳过端口扫描，直接用写死的 192.168.1.1：
+                if (!DoukPrefs.autoConnectKnown) continue                // 【写死 IP】AP 模式（手机连着相机热点）下跳过端口扫描，直接用写死的 192.168.1.1：
                 // 网段判断是非侵入的（只读本机网卡地址，不碰 TCP 15740）。
                 if (CameraLanProbe.localIpForSubnet(NikonPtpClient.DEFAULT_NIKON_AP_IP) != null) {
                     if (autoConnectPaused) continue
@@ -1305,9 +1310,9 @@ class DoukState(
                 }
                 // 历史设备重新出现就顺手连上；用户刚手动断开（autoConnectPaused）时只列出来不连
                 if (autoConnectPaused) continue
-                // 只自动连「连接过」的设备；换网段时如果只记录过一台且只探到一台，才允许按唯一设备兜底。
+                // 自动匹配：历史 IP 优先，没有历史记录时直接连扫描到的第一台相机。
                 val hit = hits.firstOrNull { h -> known.any { it.ip == h.ip } }
-                    ?: hits.singleOrNull()?.takeIf { known.size == 1 }
+                    ?: hits.firstOrNull()
                     ?: continue
                 val nowMs = System.currentTimeMillis()
                 // 看门狗只在失败超过三次后的长间隔阶段接手；快速重试阶段由 autoConnectOnce 控制，
@@ -1359,27 +1364,28 @@ class DoukState(
                         }
                     }
                 }
-                if (connected && !wasConnected && DoukPrefs.galleryCameraPreload &&
-                    cameraPhotos.isEmpty() && !vm.isLoadingStorageFiles
-                ) {
-                    // 连接瞬间先让属性同步和取景把单线程命令队列用掉：机身一次只处理一条事务，
-                    // 三方同时抢的结果就是「连上一次，图库/监视/控制全不能用」。
-                    // 预读延后 3 秒、只取 12 张，且不走 AdvancedTransfer；进图库再按页补。
-                    ioScope.launch {
-                        delay(3_000)
-                        if (isConnected) loadCameraPhotos(count = 12, prepareTransfer = false)
-                    }
+                if (connected && !wasConnected) {
+                    lockedPromptShownForSession = false
+                    lockedImportAllowedForSession = !DoukPrefs.lockedAskBeforeImport
+                    lockedPromptCount = 0
+                }
+                if (!connected) {
+                    lockedImportPrompt = false
+                    lockedPromptShownForSession = false
+                    lockedImportAllowedForSession = false
+                    lockedProbeJob?.cancel()
+                    lockedProbeJob = null
                 }
                 if (connected && !wasConnected && DoukPrefs.lockedOnly && DoukPrefs.lockedAutoImport) {
-                    // 「仅连接后新增」需要连接瞬间的锁定句柄做分界；普通模式不做这次枚举
+                    // 「仅连接后新增」需要连接瞬间的保护文件句柄做分界；普通模式不做这次枚举
                     if (DoukPrefs.lockedNewOnly) vm.snapshotLockedBaseline()
-                    if (DoukPrefs.lockedAskBeforeImport) lockedImportPrompt = true
+                    if (DoukPrefs.lockedAskBeforeImport) probeLockedImportForPrompt()
                     else vm.importLockedPhotos(onlyAfterConnect = DoukPrefs.lockedNewOnly)
                 }
                 wasConnected = connected
             }
         }
-        // 「仅连接后新增」只在连接瞬间扫一次会漏掉“拍完再在机身加锁”的情况：
+        // 「仅连接后新增」只在连接瞬间扫一次会漏掉“拍完再在机身加保护”的情况：
         // 连着相机时低频巡检，发现新的锁定句柄就导入（带去重，避免重复下载）。
         // 取样间隔压到几秒：用户在机身上给照片加锁后，不打开设置页也能很快自动下载。
         // 取景期间不抢 PTP 通道（进存储枚举会打断实时取景），退出取景后下一轮立刻补扫。
@@ -1401,6 +1407,12 @@ class DoukState(
                     if (lastScanAt != 0L && now - lastScanAt < interval) continue
                     lastScanAt = now
                     round++
+                    if (DoukPrefs.lockedAskBeforeImport && !lockedImportAllowedForSession) {
+                        // 还没允许本次连接导入：没有弹过问询就先统计一次，真的有待导入文件才弹；
+                        // 用户点了取消就整段连接都安静，重连再问。
+                        if (!lockedPromptShownForSession && !lockedImportPrompt) probeLockedImportForPrompt()
+                        continue
+                    }
                     // 平时只看最新 40 个（覆盖“刚拍完才在机身上加锁”）；
                     // 每 6 轮补一次全量，捞得到在回放里给老照片补锁的情况。
                     val fullSweep = round % 6 == 0
@@ -1415,7 +1427,7 @@ class DoukState(
         }
         bluetoothReadyObserver = ioScope.launch(Dispatchers.Main) {
             snapshotFlow { ble.phase.value }.collect { phase ->
-                if (phase == com.lutcamera.lutcamerapro.network.nikon.ble.NikonBleGpsClient.Phase.READY) {
+                if (phase == com.lutcamera.lutcamerapro.network.nikon.ble.BleGpsClient.Phase.READY) {
                     lanScanning = false
                     lanFound = emptyList()
                 }
@@ -1469,7 +1481,7 @@ class DoukState(
         if (autoConnectPaused) return
         // USB/蓝牙模式不要偷偷走 Wi-Fi 自动连接
         if (connectMode == ConnectMode.USB_PTP || connectMode == ConnectMode.BLUETOOTH) return
-        if (ble.phase.value == com.lutcamera.lutcamerapro.network.nikon.ble.NikonBleGpsClient.Phase.READY) return
+        if (ble.phase.value == com.lutcamera.lutcamerapro.network.nikon.ble.BleGpsClient.Phase.READY) return
         if (isConnected || isConnecting) return
         // 事件通道抖动会让 UI 的 isConnected 短暂变 false，但 PTP 会话其实还活着。
         // 这时再连一次会顶掉旧会话，旧会话报断线，界面就来回横跳——以真实会话为准。
@@ -1479,7 +1491,6 @@ class DoukState(
         if (now - lastAutoConnectAttemptAt < minGapMs) return
         lastAutoConnectAttemptAt = now
         val known = DoukPrefs.knownDevices()
-        if (known.isEmpty()) return
         // 【写死 IP】AP 模式（手机连着相机热点）下跳过端口扫描：
         // 15740 只有一个客户端槽，「建链即关」的探测会被机身记成失败连接。
         // 用非侵入方式判断（本机是否落在 192.168.1.x 网段，不碰 TCP），
@@ -1497,10 +1508,10 @@ class DoukState(
             timeoutMs = 300,
             preferred = CameraLanProbe.priorityTargets(context, known.map { it.ip })
         )
-        // 换网段后 IP 会变：只有一台历史设备且只探到一台，才认为就是它；
-        // 有多台历史设备时绝不猜，避免把别的相机/同名端口当成已连接过的设备。
+        // 扫描到的任何一台尼康 PTP 相机都可以自动匹配：优先连历史 IP，
+        // 没有历史记录时直接连第一台命中的相机，不再要求用户先手动添加设备。
         val hit = hits.firstOrNull { h -> known.any { it.ip == h.ip } }
-            ?: if (known.size == 1) hits.singleOrNull() else null
+            ?: hits.firstOrNull()
         if (hit == null) {
             DoukLog.i("Scan", "AUTO_LOOP_MISS", "nets" to CameraLanProbe.localNetworkSummary())
             return
@@ -1548,16 +1559,19 @@ class DoukState(
                 lastHint = "正在扫描相机的蓝牙广播…"
             }
             else -> {
-                if (ble.phase.value == com.lutcamera.lutcamerapro.network.nikon.ble.NikonBleGpsClient.Phase.READY) {
+                if (ble.phase.value == com.lutcamera.lutcamerapro.network.nikon.ble.BleGpsClient.Phase.READY) {
                     lastHint = "相机蓝牙已连接，已暂停 Wi‑Fi 搜索（同一时间只保留一路）"
                     return
                 }
-                // 【写死 IP】AP 直连模式下跳过端口扫描：地址固定 192.168.1.1，
-                // 探测 15740 会被机身记成失败连接（单客户端槽），直接进 PTP 握手。
+                // AP 直连：跳过 15740 扫描（单客户端槽），但目标地址从当前网关读，
+                // 不再无条件写死 192.168.1.1；网关拿不到才回默认值。
                 if (connectMode == ConnectMode.WIFI_AP) {
-                    DoukLog.i("Scan", "MANUAL_AP_FIXED", "ip" to NikonPtpClient.DEFAULT_NIKON_AP_IP)
-                    lastHint = "相机热点直连模式，直接用 ${NikonPtpClient.DEFAULT_NIKON_AP_IP} 连接…"
-                    connectSafely(context, NikonPtpClient.DEFAULT_NIKON_AP_IP, skipPreflight = true)
+                    val target = CameraLanProbe.gatewayCandidates(context)
+                        .firstOrNull { CameraLanProbe.isValidIpv4(it) }
+                        ?: NikonPtpClient.DEFAULT_NIKON_AP_IP
+                    DoukLog.i("Scan", "MANUAL_AP", "ip" to target)
+                    lastHint = "相机热点直连模式，直接用 $target 连接…"
+                    connectSafely(context, target, skipPreflight = true)
                     return
                 }
                 lastHint = "正在搜索相机…"
@@ -1615,49 +1629,45 @@ class DoukState(
     }
 
     /**
-     * 连接前先验证 TCP 15740 是否真的能通，再进入 PTP 握手。
-     *
-     * 之前的实现直接把 IP 丢给 PTP 客户端，网络不通时界面只显示「未连接」，
-     * 用户没法判断是 IP 写错、还是没连上相机热点。这里把每一步都回显出来。
-     *
-     * [attempts] 是端口探测次数：默认 2 次，配对完成后的重连要更多次 ——
-     * 尼康在配对提交成功后会把内部服务从「配对服务」切到「正常服务」并重启 Wi-Fi，
-     * 期间 15740 会关掉十几秒，一次探测必然判成「IP 不可达」。
-     */
-    /**
-     * AP 直连的目标地址：手动填的 > 上次连成功记住的（记忆）> 机身默认 192.168.1.1。
+     * AP 直连的目标地址：入网时拿到的地址 > 当前相机热点网关 > 机身默认 192.168.1.1。
      * 全程不做 15740 端口探测 —— 尼康机身只给一个客户端槽，探测的建链即关会被记成失败连接。
      *
-     * 传进来的值等于默认地址时按「用户没手动填」处理，才让记忆地址顶上来；
-     * 填了别的地址就是明确的覆盖，记忆不再参与。
+     * 传进来的非默认地址视为明确目标（例如另一网段的机身），不再改写成 192.168.1.1。
      */
     private fun resolveApTarget(context: Context, requested: String): Pair<String, String> {
-        // 【写死 IP】AP 模式下不再解析相机 IP（手动/网关/记忆地址全部停用），直接固定 192.168.1.1。
-        /*
         val manual = requested.trim()
-        if (manual.isNotEmpty() && manual != NikonPtpClient.DEFAULT_NIKON_AP_IP) return manual to "手动"
-        val app = context.applicationContext
-        // 相机自己做热点时它就是网关：手机加入该热点后，默认路由的网关地址就是机身地址。
-        // 这比「记住上次的 IP」可靠 —— 换过网络、换过机身之后记忆值可能还指着旧网段。
-        val ssid = CameraHotspot.currentSsid(app)
-        val onCameraAp = ssid != null && CameraHotspot.isCameraSsid(ssid)
-        val gateway = CameraLanProbe.gatewayCandidates(app).firstOrNull { CameraLanProbe.isValidIpv4(it) }
-        if (onCameraAp && gateway != null) {
-            DoukLog.i("Connect", "AP_GATEWAY", "ip" to gateway, "ssid" to ssid)
-            return gateway to "网关"
-        }
-        val remembered = app
-            .getSharedPreferences("nikon_transport", Context.MODE_PRIVATE)
-            .getString(PREF_LAST_AP_IP, null)
-            ?.trim()
-            ?.takeIf { CameraLanProbe.isValidIpv4(it) }
-        // 记忆地址只在「当前确实落在它所在网段」时才算数，否则换网后必然连空。
-        if (!remembered.isNullOrBlank() && CameraLanProbe.localIpForSubnet(remembered) != null) {
-            return remembered to "记忆"
+        // 入网时已经从 DHCP/网关拿到的地址（例如 192.168.1.10）必须保留；
+        // 旧逻辑无条件改成 192.168.1.1，会把非默认网段的机身直接连空。
+        if (manual.isNotEmpty() &&
+            manual != NikonPtpClient.DEFAULT_NIKON_AP_IP &&
+            CameraLanProbe.isValidIpv4(manual)
+        ) return manual to "入网地址"
+
+        // 用户没填具体地址时，只有确认当前确实在相机热点上才信网关；
+        // 否则家用路由器的网关会被误当成相机。
+        val onCameraAp = CameraHotspot.currentSsid(context)
+            ?.let { CameraHotspot.isCameraSsid(it) } == true
+        if (onCameraAp) {
+            val gateway = CameraLanProbe.gatewayCandidates(context)
+                .firstOrNull { CameraLanProbe.isValidIpv4(it) }
+            if (gateway != null) {
+                DoukLog.i("Connect", "AP_GATEWAY", "ip" to gateway, "requested" to manual)
+                return gateway to "网关"
+            }
+            // 网关读不到时，用上次真正连通过的地址；只在它仍落在本机当前 Wi‑Fi
+            // 子网里才采用，避免把旧网段（例如 192.168.1.x）带到 192.168.3.x。
+            val remembered = context.applicationContext
+                .getSharedPreferences("nikon_transport", Context.MODE_PRIVATE)
+                .getString(PREF_LAST_AP_IP, null)
+            if (remembered != null &&
+                CameraLanProbe.isValidIpv4(remembered) &&
+                CameraLanProbe.localIpForSubnet(remembered) != null
+            ) {
+                DoukLog.i("Connect", "AP_MEMORY", "ip" to remembered, "requested" to manual)
+                return remembered to "记忆"
+            }
         }
         return NikonPtpClient.DEFAULT_NIKON_AP_IP to "默认"
-        */
-        return NikonPtpClient.DEFAULT_NIKON_AP_IP to "写死"
     }
 
     /** 连上之后把这次的地址落盘，下次当「记忆 IP」用。 */
@@ -1668,6 +1678,16 @@ class DoukState(
             .edit().putString(PREF_LAST_AP_IP, ip).apply()
     }
 
+    /**
+     * 连接前先验证 TCP 15740 是否真的能通，再进入 PTP 握手（AP 模式跳过预检）。
+     *
+     * 之前的实现直接把 IP 丢给 PTP 客户端，网络不通时界面只显示「未连接」，
+     * 用户没法判断是 IP 写错、还是没连上相机热点。这里把每一步都回显出来。
+     *
+     * [attempts] 是端口探测次数：默认 2 次，配对完成后的重连要更多次 ——
+     * 尼康在配对提交成功后会把内部服务从「配对服务」切到「正常服务」并重启 Wi-Fi，
+     * 期间 15740 会关掉十几秒，一次探测必然判成「IP 不可达」。
+     */
     fun connectSafely(context: Context, ip: String, attempts: Int = 2, skipPreflight: Boolean = false) {
         var target = ip.trim()
         if (target.isBlank() || !CameraLanProbe.isValidIpv4(target)) {
@@ -1689,7 +1709,7 @@ class DoukState(
                 target = resolved
             }
         }
-        applyNetworkMode(target)
+        applyNetworkMode(context, target)
         // 自动连接/搜索结果已经用 TCP 15740 探通过，没必要再做一次 1.5 秒预检；
         // 这一步在旧实现里会把每次自动连接都白白拖慢 1.5~4 秒。
         if (skipPreflight) {
@@ -1714,19 +1734,26 @@ class DoukState(
             // 诊断日志里的 PREFLIGHT_OK + 4.5s SocketTimeoutException 就是这个形态。
             // 地址用非侵入方式拿：用户填的地址优先，mDNS（UDP，不占 15740）命中再切换。
             if (apMode) {
-                // 【写死 IP】AP 模式下不再用 mDNS 选地址，直接固定 192.168.1.1。
-                val chosen = NikonPtpClient.DEFAULT_NIKON_AP_IP
+                // 目标地址已经在 resolveApTarget 里确定：入网地址/网关优先，最后才回默认 192.168.1.1。
+                // 这里只跳过 15740 端口探测，不再把地址改写成固定值。
+                var chosen = target
+                // mDNS 是 UDP，不占机身唯一的 15740 客户端槽；先问机身自己报了什么地址。
+                // 二代机身换网段、路由器不按 .1 分配、或网关不是相机时，这一步能把
+                // 目标从「猜的网关」改成「机身真实主机名解析出的 IP」。
+                val apNets = CameraLanProbe.activeLanNetworks(context.applicationContext)
+                val apNetwork = apNets.firstOrNull {
+                    it.network != null && CameraLanProbe.networkContains(context.applicationContext, it.network, chosen)
+                }?.network ?: apNets.firstOrNull { it.network != null }?.network
+                val mdnsHost = withTimeoutOrNull(1_500) {
+                    PtpDiscovery.endpoints(context.applicationContext, 1_000, apNetwork)
+                }?.firstOrNull { CameraLanProbe.isValidIpv4(it) }
+
+                if (mdnsHost != null && mdnsHost != chosen) {
+                    DoukLog.i("Connect", "AP_MDNS", "old" to chosen, "new" to mdnsHost)
+                    chosen = mdnsHost
+                }
                 DoukLog.i("Connect", "AP_DIRECT", "target" to chosen,
-                    "note" to "AP 模式写死 IP 192.168.1.1，跳过 mDNS 与 15740 端口探测，保留唯一连接机会给 PTP/IP")
-                /*
-                val mdns = runCatching {
-                    withContext(Dispatchers.IO) { PtpIpDiscovery.endpoints(context.applicationContext, 900L) }
-                }.getOrDefault(emptyList())
-                val chosen = mdns.firstOrNull { it == target } ?: mdns.firstOrNull() ?: target
-                DoukLog.i("Connect", "AP_DIRECT", "target" to chosen,
-                    "mdns" to mdns.joinToString(","),
-                    "note" to "AP 模式跳过 15740 端口探测，保留唯一连接机会给 PTP/IP")
-                */
+                    "note" to "AP 模式跳过 15740 端口探测；mDNS 只做地址确认，不占连接槽")
                 // 机身回收上一会话槽要几秒：重试现在放在 PTP 传输层（NikonPtpClient 里
                 // 2 次 × 12 秒 + 3 秒间隔，和实测能连 Z6II 的 NikonLink 同参数），
                 // 这里只发一次连接、把等待窗口给足，不再在外面叠一层重试
@@ -1753,7 +1780,7 @@ class DoukState(
             // mDNS 与端口探测同时跑：机身广播 `_ptpip._tcp` 时能直接拿到真实地址，
             // 比猜网关可靠（二代换网段、路由器不按 .1 分配时尤其有用）。
             val mdns = async(Dispatchers.IO) {
-                PtpIpDiscovery.endpoints(context.applicationContext, if (apMode) 1200L else 1600L)
+                PtpDiscovery.endpoints(context.applicationContext, if (apMode) 1200L else 1600L)
             }
             val hits = CameraLanProbe.probePreferred(
                 context = context.applicationContext,
@@ -1838,7 +1865,7 @@ class DoukState(
         }
     }
     /** 按当前选中的连接方式，把网络模式映射到 PTP 客户端 */
-    private fun applyNetworkMode(ip: String) {
+    private fun applyNetworkMode(context: Context, ip: String) {
         // 实际拓扑优先：能判断出手机连着相机热点，就不按枚举里的默认 STA 走。
         when (detectedWifiRole ?: connectMode) {
             ConnectMode.WIFI_AP -> {
@@ -1846,7 +1873,18 @@ class DoukState(
                 vm.switchWirelessMode(WirelessSubMode.AP_DIRECT)
             }
             ConnectMode.WIFI_STA -> {
-                vm.connectionMode = NikonPtpClient.ConnectionMode.PHONE_HOTSPOT
+                // 以前所有 STA 都固定写成 PHONE_HOTSPOT，日志和会话判定分不清
+                // 「本机开热点给相机」和「相机连到同一路由器」。这里按 SoftAP 实际探测：
+                // 有本机热点网卡就是 PHONE_HOTSPOT，否则按 ROUTER 处理。
+                val softAp = SoftApDetector.active(context.applicationContext)
+                vm.connectionMode = if (softAp != null) {
+                    NikonPtpClient.ConnectionMode.PHONE_HOTSPOT
+                } else {
+                    NikonPtpClient.ConnectionMode.ROUTER
+                }
+                DoukLog.i("Connect", "STA_TOPOLOGY",
+                    "softAp" to (softAp?.let { "${it.iface} ${it.ip}" } ?: "none"),
+                    "mode" to vm.connectionMode.name, "cameraIp" to ip)
                 vm.switchWirelessMode(WirelessSubMode.STA_LAN, ip)
             }
             ConnectMode.USB_PTP -> vm.connectionMode = NikonPtpClient.ConnectionMode.CAMERA_AP
@@ -1885,9 +1923,9 @@ class DoukState(
         }
         if (connectMode == ConnectMode.BLUETOOTH) {
             ble.startScan()
-            lastHint = "蓝牙模式用于 GPS 推送，正在扫描相机。若找不到或配对失败：相机蓝牙同样会被 SnapBridge 占用，" +
-                "请先在相机蓝牙菜单里删除已配对设备（含 SnapBridge），并关闭手机上 SnapBridge 的蓝牙连接。"
-            DoukLog.i("Ble", "SCAN_START", "hint" to "蓝牙会被 SnapBridge 占用")
+            lastHint = "蓝牙模式用于 GPS 推送，正在扫描相机。若找不到或配对失败：相机蓝牙同一时间只允许一台设备连接，" +
+                "请先在相机蓝牙菜单里删除其它已配对设备，并关闭手机上其它相机应用的蓝牙连接。"
+            DoukLog.i("Ble", "SCAN_START", "hint" to "蓝牙可能被其它设备占用")
             return
         }
         if (ip.isBlank()) {
@@ -1898,10 +1936,28 @@ class DoukState(
     }
 
     /**
-     * 在应用内直接加入相机热点（不跳系统设置），成功后自动探端口并连 PTP。
+     * 推荐的 AP 入网方式：让用户在系统 Wi‑Fi 里手动连上相机热点。
      *
-     * 系统对「无外网热点」会弹一次确认框，确认后由 [CameraHotspot] 持有这条网络；
-     * 用户断开连接时再释放，避免相机热点被系统提前踢掉。
+     * Z6II 的成功日志（1.3.2）里没有 JOIN_BEGIN，连接时已经是
+     * `NET_ROUTE source=EXISTING_NETWORK pinned=192.168.1.2`。说明真正稳的是
+     * 系统自己持有的 Wi‑Fi，而不是应用用 WifiNetworkSpecifier 抢一条无外网网络：
+     * 后者在部分 ROM 上会被系统收回，表现就是热点刚连上就掉、PTP 从没发出去。
+     */
+    fun guideHotspotInSystem(context: Context, ssid: String) {
+        val clean = ssid.trim().trim('"').ifBlank { savedCameraHotspot()?.ssid.orEmpty() }
+        lastHint = if (clean.isBlank()) {
+            "请在系统 Wi‑Fi 里手动连上相机热点，连上后回到本页点「搜索相机设备」。"
+        } else {
+            "请在系统 Wi‑Fi 里连接「$clean」；连上后回到本页点「搜索相机设备」，应用会自动用这条网络连 PTP。"
+        }
+        DoukLog.i("CameraHotspot", "SYSTEM_WIFI_OPEN", "ssid" to clean)
+        CameraHotspot.openSystemWifiSettings(context)
+    }
+
+    /**
+     * 备用路径：在应用内直接加入相机热点（不跳系统设置）。
+     *
+     * 只作为「用户不想去系统设置」时的兜底；主路径见 [guideHotspotInSystem]。
      */
     fun joinCameraHotspot(context: Context, ssid: String, password: String) {
         val app = context.applicationContext
@@ -1943,7 +1999,7 @@ class DoukState(
                                 "连接失败：相机热点入网后被系统断开了（约 ${(dropMs / 1000).coerceAtLeast(1)} 秒）。" +
                                     "请先关闭本机「个人热点」再点连接；同时确认相机仍停在「连接至智能设备」的等待画面。"
                             else "连接失败：热点已连上，但没读到相机的网关地址。请在相机上确认已进入「连接至智能设备」的等待画面，" +
-                                "相机屏幕不再显示等待时把 Wi‑Fi 关一次再开，然后重新点「连接相机热点（备用）」。"
+                                "相机屏幕不再显示等待时把 Wi‑Fi 关一次再开，然后重新点「连接相机热点」。"
                         } else {
                             lastTargetIp = candidate
                             lastHint = "热点已连上，相机在 $candidate，正在建立 PTP/IP 会话…"
@@ -1962,13 +2018,47 @@ class DoukState(
     /** 上次成功入网的热点，设备页用它做一键重连的默认值。 */
     fun savedCameraHotspot(): CameraHotspot.Credential? = CameraHotspot.saved()
 
+    /**
+     * 「导入前询问」只在真的会导入文件时弹一次。
+     * 先做一次只统计不下载的扫描，有候选才把 prompt 置 true；
+     * 本次连接已经问过（或用户已允许）就不再重复问。
+     */
+    private fun probeLockedImportForPrompt() {
+        if (!isConnected || lockedPromptShownForSession || lockedImportAllowedForSession || lockedImportPrompt) return
+        if (vm.isImportingLocked) return
+        lockedProbeJob?.cancel()
+        lockedProbeJob = ioScope.launch {
+            val counted = kotlinx.coroutines.CompletableDeferred<Int>()
+            vm.importLockedPhotos(
+                onlyAfterConnect = DoukPrefs.lockedNewOnly,
+                scanCount = if (DoukPrefs.lockedNewOnly) 120 else 4000,
+                quiet = true,
+                probeOnly = true,
+                onCount = { count -> if (!counted.isCompleted) counted.complete(count) }
+            )
+            val count = withTimeoutOrNull(30_000L) { counted.await() } ?: return@launch
+            withContext(Dispatchers.Main) {
+                if (!isConnected || lockedImportPrompt || lockedPromptShownForSession) return@withContext
+                lockedPromptCount = count
+                if (count > 0) {
+                    lockedPromptShownForSession = true
+                    lockedImportPrompt = true
+                }
+            }
+        }
+    }
+
     fun confirmLockedImport() {
         lockedImportPrompt = false
+        lockedImportAllowedForSession = true
         vm.importLockedPhotos(onlyAfterConnect = DoukPrefs.lockedNewOnly)
     }
 
     fun dismissLockedImport() {
         lockedImportPrompt = false
+        // 本次连接不再偷偷导入；重新插拔/重连后会再问一次。
+        lockedImportAllowedForSession = false
+        lockedPromptShownForSession = true
     }
 
     /**
@@ -2091,7 +2181,7 @@ class DoukState(
      * 配对成功之后的重新连接。
      *
      * 尼康的配对分两段：`0x952B` 取验证码、`0x935A` 提交确认。提交成功后机身会**换一套服务**
-     * （研究项目 thetether 对 Z7II/Z8 的抓包把这一步叫 pairing → normal service handoff），
+     * （公开的 Z 系列协议记录把这一步叫 pairing → normal service handoff），
      * 原来的会话被相机主动关掉，15740 端口要关十几秒才重新开放；有的机型重连热点后
      * 还会被 DHCP 换到别的 IP。所以这里按「等待 → 探测 → 换 IP → 再探测」循环，而不是探一次就报失败。
      */
@@ -2166,7 +2256,7 @@ class DoukState(
     }
 
     /** 蓝牙 GPS：选择扫描到的相机并开始配对 */
-    fun connectBleCamera(camera: NikonBleGpsClient.BleCamera) {
+    fun connectBleCamera(camera: BleGpsClient.BleCamera) {
         ble.connect(camera)
     }
 
@@ -2372,7 +2462,9 @@ class DoukState(
     val logs: List<String>
         get() = if (usbConnected) {
             listOf(usb.status.value)
-        } else if (ble.phase.value != NikonBleGpsClient.Phase.IDLE) {
+        } else if (ble.phase.value != BleGpsClient.Phase.IDLE) {
             ble.logs.value
         } else vm.logs
 }
+
+

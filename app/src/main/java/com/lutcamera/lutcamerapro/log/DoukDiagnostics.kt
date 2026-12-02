@@ -29,11 +29,21 @@ object DoukDiagnostics {
     private const val MAX_FILES_PER_DIR = 40
 
     /**
+     * 反馈现场里最有用的几项。相机机型/连接方式由 UI 在生成诊断包时传入，
+     * 手机机型与 Android 版本在这里直接读 [Build]，不需要用户手填。
+     */
+    data class Meta(
+        val cameraModel: String = "",
+        val connectionMode: String = "",
+        val protocolLabel: String = ""
+    )
+
+    /**
      * 生成到 cache/diagnostics，返回文件；调用方负责在 IO 线程调用。
      * [issue] 是用户在「反馈与建议」里填的问题描述，会原样放进 issue.txt，
      * 邮件正文也会带上，避免只有一堆日志、没有现场说明。
      */
-    fun build(context: Context, issue: String = ""): File {
+    fun build(context: Context, issue: String = "", meta: Meta = Meta()): File {
         // 日志是异步落盘的，先等队列写完，否则会漏掉用户刚点过的那几步。
         DoukLog.flushForDiagnostics()
         val dir = File(context.cacheDir, "diagnostics").apply { mkdirs() }
@@ -43,8 +53,8 @@ object DoukDiagnostics {
         val file = File(dir, "lianjing-diagnostics-$stamp.zip")
         ZipOutputStream(FileOutputStream(file)).use { zip ->
             addText(zip, "README.txt", readme(context, stamp))
-            addText(zip, "issue.txt", issueText(context, issue, stamp))
-            addText(zip, "summary.txt", diagnosticSummary(context, issue))
+            addText(zip, "issue.txt", issueText(context, issue, stamp, meta))
+            addText(zip, "summary.txt", diagnosticSummary(context, issue, meta))
             addText(zip, "device-info.txt", deviceInfo(context))
             addText(zip, "settings/preset.json", settingsJson(context))
             addDir(zip, File(context.filesDir, "douk-logs"), "logs")
@@ -59,9 +69,9 @@ object DoukDiagnostics {
         return file
     }
 
-    /** 导出到用户通过 SAF 选定的位置。 */
-    fun exportTo(context: Context, uri: Uri): Result<File> = runCatching {
-        val file = build(context)
+    /** 导出到用户通过 SAF 选定的位置；issue 会写进 issue.txt。 */
+    fun exportTo(context: Context, uri: Uri, issue: String = "", meta: Meta = Meta()): Result<File> = runCatching {
+        val file = build(context, issue, meta)
         val out = context.contentResolver.openOutputStream(uri, "wt")
             ?: context.contentResolver.openOutputStream(uri)
             ?: error("无法写入所选文件")
@@ -81,9 +91,10 @@ object DoukDiagnostics {
         to: String,
         subject: String,
         body: String,
-        issue: String = ""
+        issue: String = "",
+        meta: Meta = Meta()
     ): Result<File> = runCatching {
-        val file = build(context, issue)
+        val file = build(context, issue, meta)
         val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
         val intent = Intent(Intent.ACTION_SEND).apply {
             type = "application/zip"
@@ -102,8 +113,8 @@ object DoukDiagnostics {
     }
 
     /** 直接拉起系统分享面板，用户选微信/邮件即可把 ZIP 发给开发者。 */
-    fun share(context: Context): Result<File> = runCatching {
-        val file = build(context)
+    fun share(context: Context, meta: Meta = Meta()): Result<File> = runCatching {
+        val file = build(context, meta = meta)
         val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
         val intent = Intent(Intent.ACTION_SEND).apply {
             type = "application/zip"
@@ -125,26 +136,41 @@ object DoukDiagnostics {
         file
     }
 
-    private fun issueText(context: Context, issue: String, stamp: String): String = buildString {
+    private fun issueText(context: Context, issue: String, stamp: String, meta: Meta): String = buildString {
         appendLine("连镜 问题反馈")
         appendLine("生成时间：$stamp")
         appendLine("版本：${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})")
-        appendLine("设备：${Build.MANUFACTURER} ${Build.MODEL} / Android ${Build.VERSION.RELEASE} (SDK ${Build.VERSION.SDK_INT})")
         appendLine()
-        appendLine("【问题描述】")
-        appendLine(issue.trim().ifBlank { "（用户未填写问题描述，请结合 summary.txt 与 logs/ 定位）" })
+        appendLine("【设备与连接】")
+        appendLine(deviceFacts(meta).trimEnd())
+        appendLine()
+        appendLine("【具体问题｜建议】")
+        appendLine("（写清楚现象、复现步骤、期望结果；只写建议也可以）")
+        appendLine(issue.trim().ifBlank { "（用户未填写，请结合 summary.txt 与 logs/ 定位）" })
+    }
+
+    /** 自动识别项：相机型号由 UI 传入，手机型号/Android 版本直接读系统。 */
+    private fun deviceFacts(meta: Meta): String = buildString {
+        appendLine("相机机型：${meta.cameraModel.trim().ifBlank { "未连接相机 / 未识别到型号" }}")
+        appendLine("手机机型：${Build.MANUFACTURER} ${Build.MODEL}")
+        appendLine("Android：${Build.VERSION.RELEASE}（SDK ${Build.VERSION.SDK_INT}）")
+        appendLine("连接方式：${meta.connectionMode.trim().ifBlank { "未连接" }}")
+        if (meta.protocolLabel.isNotBlank()) appendLine("协议档案：${meta.protocolLabel.trim()}")
     }
 
     /**
      * 诊断摘要：邮件里最先看的一页。只取最近两次会话，避免把几 MB 日志甩给开发者。
      * 先给「错误 / 警告 / 关键流程」，再给最后 40 行，足够还原用户点了什么、卡在哪。
      */
-    private fun diagnosticSummary(context: Context, issue: String): String = buildString {
+    private fun diagnosticSummary(context: Context, issue: String, meta: Meta): String = buildString {
         appendLine("连镜 诊断摘要")
         appendLine("生成时间：${SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date())}")
         appendLine("版本：${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})")
         appendLine()
-        appendLine("【用户描述】")
+        appendLine("【设备与连接】")
+        appendLine(deviceFacts(meta).trimEnd())
+        appendLine()
+        appendLine("【具体问题｜建议】")
         appendLine(issue.trim().ifBlank { "（未填写）" })
         appendLine()
         val dir = File(context.filesDir, "douk-logs")
@@ -191,7 +217,7 @@ object DoukDiagnostics {
         appendLine("版本：${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})")
         appendLine()
         appendLine("目录说明：")
-        appendLine("- issue.txt  你填写的问题描述与设备/版本信息，和邮件正文一致")
+        appendLine("- issue.txt  自动识别的相机/手机/连接方式，以及你填写的具体问题或建议")
         appendLine("- summary.txt 本次与上次会话的关键事件、错误警告和最后操作，先看这个")
         appendLine("- logs/      结构化运行日志，每次启动一份，记录连接/传输/图库/蓝牙 GPS 关键事件")
         appendLine("- xlog/      底层文件日志，按天分文件，用于进程异常退出前的最后现场")
@@ -250,13 +276,13 @@ object DoukDiagnostics {
     }
 
     /** 给 UI 用的安全分享入口：IO 失败时返回异常，由调用方 Toast。 */
-    fun shareSafely(context: Context): String = runCatching {
-        share(context)
+    fun shareSafely(context: Context, meta: Meta = Meta()): String = runCatching {
+        share(context, meta)
         "诊断日志已生成，正在打开分享面板"
     }.getOrElse { "生成诊断日志失败：${it.message}" }
 
-    fun exportSafely(context: Context, uri: Uri): String = runCatching {
-        exportTo(context, uri).getOrThrow()
+    fun exportSafely(context: Context, uri: Uri, issue: String = "", meta: Meta = Meta()): String = runCatching {
+        exportTo(context, uri, issue, meta).getOrThrow()
         "诊断日志已导出"
     }.getOrElse { "导出诊断日志失败：${it.message}" }
 

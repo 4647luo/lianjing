@@ -69,9 +69,9 @@ internal fun PicCtrlPage(vm: NikonViewModel, onBack: () -> Unit) {
     var msg by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
     var confirmErase by remember { mutableStateOf(false) }
+    var slotAction by remember { mutableStateOf<PicSlotAction?>(null) }
 
     val slots = vm.picCtrlSlotInfos
-    val selected = slots.firstOrNull { it.index == targetSlot }
 
     LaunchedEffect(Unit) {
         if (vm.isConnected && slots.isEmpty()) vm.loadPicCtrlSlots()
@@ -120,6 +120,17 @@ internal fun PicCtrlPage(vm: NikonViewModel, onBack: () -> Unit) {
                 }
             }
             if (pc == null) {
+                if (e in setOf("np3", "ncp", "np2")) {
+                    val raw = withContext(Dispatchers.IO) {
+                        runCatching { java.io.File(DoukPrefs.lutDir(context), name).readBytes() }.getOrNull()
+                    }
+                    if (raw != null && raw.size >= 392) {
+                        busy = true
+                        msg = "文件不是 614 配方，按原样写入 C-$slot…"
+                        vm.importRawPictureControl(slot, raw, name) { r -> msg = r; busy = false }
+                        return@launch
+                    }
+                }
                 busy = false
                 msg = "文件已存进资源库，但里面没有可用的曲线（可能是不带曲线的 NCP）"
                 return@launch
@@ -171,70 +182,24 @@ internal fun PicCtrlPage(vm: NikonViewModel, onBack: () -> Unit) {
             PcCard {
                 PcRow(
                     title = "机身自定义槽位",
-                    subtitle = "C-1 ~ C-9；先点一个槽位，再看下面的操作",
+                    subtitle = "读取 C-1 ~ C-9；真正操作时才弹出槽位选择",
                     value = if (vm.picCtrlBusy) "读取中…" else "读取",
                     enabled = vm.isConnected && !vm.picCtrlBusy
                 ) { vm.loadPicCtrlSlots() }
                 PcDivider()
-                if (slots.isEmpty()) {
-                    Text(
-                        "还没有读到槽位。连接相机后点上面的「读取」。",
-                        fontSize = 12.sp,
-                        color = DoukColors.textTertiary,
-                        modifier = Modifier.padding(16.dp)
-                    )
-                } else {
-                    slots.forEach { info ->
-                        val active = info.index == targetSlot
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable { targetSlot = info.index; msg = "" }
-                                .padding(horizontal = DoukSpace.md, vertical = 11.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(
-                                "C-${info.index}",
-                                fontSize = 13.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = if (active) DoukColors.accent else DoukColors.textPrimary,
-                                modifier = Modifier.width(44.dp)
-                            )
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    if (info.empty) "空槽" else info.name.ifBlank { "未命名" },
-                                    fontSize = 13.sp,
-                                    color = if (info.empty) DoukColors.textTertiary else DoukColors.textPrimary
-                                )
-                                val sub = buildString {
-                                    if (!info.empty) append("${info.bytes} 字节")
-                                    if (info.backup.isNotBlank()) {
-                                        if (isNotEmpty()) append(" · ")
-                                        append(info.backup)
-                                    }
-                                }
-                                if (sub.isNotBlank()) {
-                                    Spacer(modifier = Modifier.height(2.dp))
-                                    Text(sub, fontSize = 11.sp, color = DoukColors.textTertiary)
-                                }
-                            }
-                            if (active) {
-                                Icon(
-                                    Icons.Rounded.Check,
-                                    contentDescription = null,
-                                    tint = DoukColors.accent,
-                                    modifier = Modifier.size(16.dp)
-                                )
-                            }
-                        }
-                        if (info.index != 9) PcDivider()
-                    }
-                }
+                Text(
+                    if (slots.isEmpty()) "还没有读到槽位，点上面「读取」同步机身状态。"
+                    else "已读取 ${slots.size} 个槽位 · ${slots.count { !it.empty }} 个已写入",
+                    fontSize = 12.sp,
+                    lineHeight = 18.sp,
+                    color = DoukColors.textTertiary,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp)
+                )
             }
 
             Spacer(modifier = Modifier.height(16.dp))
             Text(
-                "C-$targetSlot 的操作",
+                "槽位操作",
                 style = DoukType.section,
                 color = DoukColors.textSecondary
             )
@@ -242,36 +207,24 @@ internal fun PicCtrlPage(vm: NikonViewModel, onBack: () -> Unit) {
             PcCard {
                 PcRow(
                     title = "导入预设",
-                    subtitle = "选 .NP3 / .NCP 或 .cube 文件，直接写进 C-$targetSlot",
+                    subtitle = "先选 C-1 ~ C-9，再选择文件写入",
                     value = "选择",
                     enabled = vm.isConnected && !busy
-                ) { presetPicker.launch("*/*") }
+                ) { slotAction = PicSlotAction.Preset }
                 PcDivider()
                 PcRow(
                     title = "导入槽位",
-                    subtitle = "微调内置校准或导入文件，看完效果再写进 C-$targetSlot",
-                    value = "微调"
-                ) { tuneSlot = targetSlot }
-                PcDivider()
-                PcRow(
-                    title = "从备份还原",
-                    subtitle = (selected?.backup ?: "").ifBlank { "该槽还没有备份记录" },
-                    value = "还原",
-                    enabled = vm.isConnected && !busy && selected?.backup?.isNotBlank() == true
-                ) {
-                    busy = true
-                    msg = "正在还原 C-$targetSlot…"
-                    vm.rollbackPicCtrlSlot(targetSlot) { r -> msg = r; busy = false }
-                }
+                    subtitle = "先选 C-1 ~ C-9，再微调内置校准或导入文件",
+                    value = "微调",
+                    enabled = vm.isConnected && !busy
+                ) { slotAction = PicSlotAction.Tune }
                 PcDivider()
                 PcRow(
                     title = "删除槽位",
-                    subtitle = "清空 C-$targetSlot，机身菜单里会回到空槽",
+                    subtitle = "先选 C-1 ~ C-9，确认后清空",
                     value = "删除",
                     enabled = vm.isConnected && !busy
-                ) {
-                    confirmErase = true
-                }
+                ) { slotAction = PicSlotAction.Erase }
             }
 
             if (msg.isNotBlank()) {
@@ -288,11 +241,80 @@ internal fun PicCtrlPage(vm: NikonViewModel, onBack: () -> Unit) {
         }
     }
 
+    slotAction?.let { action ->
+        AlertDialog(
+            onDismissRequest = { slotAction = null },
+            title = {
+                Text(
+                    when (action) {
+                        PicSlotAction.Preset -> "导入预设到哪个槽位？"
+                        PicSlotAction.Tune -> "微调并写入哪个槽位？"
+                        PicSlotAction.Erase -> "删除哪个槽位？"
+                    }
+                )
+            },
+            text = {
+                Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
+                    (1..9).forEach { index ->
+                        val info = slots.firstOrNull { it.index == index }
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    targetSlot = index
+                                    msg = ""
+                                    slotAction = null
+                                    when (action) {
+                                        PicSlotAction.Preset -> presetPicker.launch("*/*")
+                                        PicSlotAction.Tune -> tuneSlot = index
+                                        PicSlotAction.Erase -> confirmErase = true
+                                    }
+                                }
+                                .padding(vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                "C-$index",
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = DoukColors.textPrimary,
+                                modifier = Modifier.width(48.dp)
+                            )
+                            Text(
+                                when {
+                                    info == null -> "未读取"
+                                    info.empty -> "空槽"
+                                    else -> info.name.ifBlank { "未命名" }
+                                },
+                                fontSize = 13.sp,
+                                color = if (info?.empty == false) DoukColors.textPrimary
+                                else DoukColors.textTertiary,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Icon(
+                                Icons.Rounded.ChevronRight,
+                                contentDescription = null,
+                                tint = DoukColors.textTertiary,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+                        if (index != 9) PcDivider()
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { slotAction = null }) {
+                    Text("取消", color = DoukColors.textSecondary)
+                }
+            }
+        )
+    }
+
     if (confirmErase) {
         AlertDialog(
             onDismissRequest = { confirmErase = false },
             title = { Text("删除 C-$targetSlot？") },
-            text = { Text("这个自定义槽会被清空，机身菜单里回到空槽。写入前的备份还在，可以从备份还原。") },
+            text = { Text("这个自定义槽会被清空，机身菜单里回到空槽。以后要恢复只能重新导入预设。") },
             confirmButton = {
                 TextButton(onClick = {
                     confirmErase = false
@@ -309,6 +331,8 @@ internal fun PicCtrlPage(vm: NikonViewModel, onBack: () -> Unit) {
         )
     }
 }
+
+private enum class PicSlotAction { Preset, Tune, Erase }
 
 // ===== 公共小部件（微调页也用） =====
 

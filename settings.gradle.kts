@@ -24,5 +24,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "Douk"
+rootProject.name = "LensLink"
 include(":app")

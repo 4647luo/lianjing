@@ -570,7 +570,7 @@ class LutViewModel(application: Application) : AndroidViewModel(application) {
                 val values = ContentValues().apply {
                     put(MediaStore.MediaColumns.DISPLAY_NAME, filename)
                     put(MediaStore.MediaColumns.MIME_TYPE, "image/jpeg")
-                    put(MediaStore.MediaColumns.RELATIVE_PATH, "Pictures/LutCameraPro")
+                    put(MediaStore.MediaColumns.RELATIVE_PATH, "Pictures/连镜")
                 }
                 contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)?.let { uri ->
                     contentResolver.openOutputStream(uri)?.use { fos ->

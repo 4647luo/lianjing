@@ -31,11 +31,11 @@ import java.util.UUID
 /**
  * 尼康 ML‑L7 蓝牙遥控（Remote 模式）。
  *
- * 与 [NikonBleGpsClient] 的「智能设备」模式是两套配对：
+ * 与 [BleGpsClient] 的「智能设备」模式是两套配对：
  *  - 智能设备：PAIR 0x2000 + Blowfish 挑战，用来写 GEO/TIME；
  *  - 遥控器：PAIR 0x2087 + 固定 4 阶段握手，用来写快门 0x2083。
  *
- * 协议事实来自公开逆向项目 gkoh/furble（MIT）的 NikonRemote 实现：
+ * 协议事实来自公开项目 gkoh/furble（MIT）的 NikonRemote 实现：
  *  - stage1 = 01 + 8 字节 00..01 + id 全 0
  *  - stage2 回 02 + 16 字节 0；stage3 回 03 + 16 字节 0
  *  - stage4 带回相机序列号，之后可写快门
@@ -495,3 +495,4 @@ class NikonBleRemoteClient(private val context: Context) {
         shutterBusy = false
     }
 }
+

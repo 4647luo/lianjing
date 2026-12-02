@@ -42,6 +42,8 @@ object GalleryFileOps {
         /** 拍摄地点（EXIF GPS），没有就留 null，详情页据此决定要不要给「地图查看」 */
         val lat: Double? = null,
         val lon: Double? = null,
+        /** EXIF GPS 海拔（米），海平面以上为正；没有海拔就留 null */
+        val altitude: Double? = null,
         /** 详情页「EXIF」一段：相机/镜头/曝光/白平衡等键值对，按读取顺序展示 */
         val exifRows: List<Pair<String, String>> = emptyList()
     )
@@ -208,10 +210,12 @@ object GalleryFileOps {
         // ref 为空（实测日志见 DoukLog 的 GPS_FALLBACK），所以先自己走一遍 TIFF，读不到再问库。
         var latD: Double? = null
         var lonD: Double? = null
+        var altitudeD: Double? = null
         val byTiff = readGpsFromJpeg(file)
         if (byTiff != null) {
             latD = byTiff.first
             lonD = byTiff.second
+            altitudeD = byTiff.third
         } else if (exif != null) {
             val gps = FloatArray(2)
             val got = runCatching { exif.getLatLong(gps) }.getOrDefault(false)
@@ -219,6 +223,11 @@ object GalleryFileOps {
                 latD = gps[0].toDouble()
                 lonD = gps[1].toDouble()
             }
+        }
+        if (altitudeD == null) {
+            altitudeD = runCatching { exif?.getAltitude(Double.NaN) }
+                .getOrNull()
+                ?.takeIf { !it.isNaN() }
         }
         return Meta(
             fileName = fileName,
@@ -236,6 +245,7 @@ object GalleryFileOps {
             copyright = copyright,
             lat = latD,
             lon = lonD,
+            altitude = altitudeD,
             exifRows = exifRowsOf(exif)
         )
     }
@@ -319,12 +329,15 @@ object GalleryFileOps {
         } else String.format(java.util.Locale.US, "%.1f", rounded)
     }
 
+    /** 详情页海拔显示：39.0 → “39 m”，39.4 → “39.4 m”。 */
+    fun altitudeText(meters: Double): String = "${trimNum(meters)} m"
+
     /**
-     * 直接从 JPEG 的 EXIF 里解 GPS 经纬度（IFD0 → GPS IFD，按 TIFF 规范走一遍）。
+     * 直接从 JPEG 的 EXIF 里解 GPS 经纬度与海拔（IFD0 → GPS IFD，按 TIFF 规范走一遍）。
      *
      * 只读文件头 96KB：EXIF 一定在最前面的 APP 段里，不值得为一张图把几十 MB 全读进来。
      */
-    private fun readGpsFromJpeg(file: File): Pair<Double, Double>? {
+    private fun readGpsFromJpeg(file: File): Triple<Double, Double, Double?>? {
         val res = runCatching { parseGpsTiff(file) }
         if (res.isFailure) {
             DoukLog.w(
@@ -339,12 +352,19 @@ object GalleryFileOps {
         if (value == null) {
             DoukLog.d("Exif", "GPS_TIFF_MISS", "file" to file.name)
         } else {
-            DoukLog.i("Exif", "GPS_BY_TIFF", "file" to file.name, "lat" to value.first, "lon" to value.second)
+            DoukLog.i(
+                "Exif",
+                "GPS_BY_TIFF",
+                "file" to file.name,
+                "lat" to value.first,
+                "lon" to value.second,
+                "alt" to value.third
+            )
         }
         return value
     }
 
-    internal fun parseGpsTiff(file: File): Pair<Double, Double>? {
+    internal fun parseGpsTiff(file: File): Triple<Double, Double, Double?>? {
         // 只读头部 96KB：EXIF 一定在最前面的 APP 段里，没必要为一张几十 MB 的照片整读进内存
         val head = runCatching {
             java.io.FileInputStream(file).use { s ->
@@ -359,7 +379,7 @@ object GalleryFileOps {
             }
         }.getOrNull() ?: return null
         val readLen = head.size
-        fun miss(why: String): Pair<Double, Double>? {
+        fun miss(why: String): Triple<Double, Double, Double?>? {
             DoukLog.d("Exif", "GPS_TIFF_STEP", "file" to file.name, "why" to why, "size" to readLen)
             return null
         }
@@ -411,6 +431,20 @@ object GalleryFileOps {
             return acc
         }
 
+        fun rational1(e: Int): Double? {
+            val at = tiff + u32(e + 8)
+            if (at < 0 || at + 8 > head.size) return null
+            val num = u32(at)
+            val den = u32(at + 4)
+            if (num < 0 || den <= 0) return null
+            return num.toDouble() / den
+        }
+
+        fun byteValue(e: Int): Int? {
+            if (e + 8 >= head.size) return null
+            return head[e + 8].toInt() and 0xFF
+        }
+
         if (u16(tiff + 2) != 42) return miss("magic=${u16(tiff + 2)} tiff=$tiff")
         val ifd0 = tiff + u32(tiff + 4)
         var gpsIfd = -1
@@ -426,6 +460,8 @@ object GalleryFileOps {
 
         var lat: Double? = null
         var lon: Double? = null
+        var altitude: Double? = null
+        var altitudeRef = 0
         var latRef = ""
         var lonRef = ""
         val gn = u16(gpsIfd).coerceAtMost(64)
@@ -436,6 +472,8 @@ object GalleryFileOps {
                 0x0002 -> lat = rational3(e)
                 0x0003 -> lonRef = asciiOf(e, u16(e + 4)) ?: ""
                 0x0004 -> lon = rational3(e)
+                0x0005 -> altitudeRef = byteValue(e) ?: 0
+                0x0006 -> altitude = rational1(e)
             }
         }
         val la = lat ?: return miss("lat=null gn=$gn gps=$gpsIfd")
@@ -443,7 +481,8 @@ object GalleryFileOps {
         if (la == 0.0 && lo == 0.0) return miss("zero latlon")
         val laSign = if (latRef.uppercase().startsWith("S")) -1.0 else 1.0
         val loSign = if (lonRef.uppercase().startsWith("W")) -1.0 else 1.0
-        return Pair(la * laSign, lo * loSign)
+        val alt = altitude?.let { if (altitudeRef == 1) -it else it }
+        return Triple(la * laSign, lo * loSign, alt)
     }
 
     /** 在 JPEG 头部逐段走，找到 APP1 里 "Exif" 标记之后的 TIFF 起点；遇到 SOS 就停。 */
@@ -478,6 +517,7 @@ object GalleryFileOps {
         var taken: Long? = null
         var lat: Double? = null
         var lon: Double? = null
+        var altitude: Double? = null
         runCatching {
             context.contentResolver.query(
                 uri,
@@ -520,6 +560,9 @@ object GalleryFileOps {
         val exif = runCatching {
             context.contentResolver.openInputStream(uri)?.use { ExifInterface(it) }
         }.getOrNull()
+        altitude = runCatching { exif?.getAltitude(Double.NaN) }
+            .getOrNull()
+            ?.takeIf { !it.isNaN() }
         val camera = exif?.getAttribute(ExifInterface.TAG_MODEL)?.trim()?.takeIf { it.isNotBlank() }
         val lens = exif?.getAttribute(ExifInterface.TAG_LENS_MODEL)?.trim()?.takeIf { it.isNotBlank() }
         val exposure = exif?.let { e ->
@@ -545,6 +588,7 @@ object GalleryFileOps {
             artist = exif?.getAttribute(ExifInterface.TAG_ARTIST)?.trim()?.takeIf { it.isNotBlank() },
             copyright = exif?.getAttribute(ExifInterface.TAG_COPYRIGHT)?.trim()?.takeIf { it.isNotBlank() },
             lat = lat, lon = lon,
+            altitude = altitude,
             exifRows = exifRowsOf(exif)
         )
     }

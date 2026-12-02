@@ -14,7 +14,7 @@ import kotlin.math.abs
 /**
  * 尼康「智能设备」（蓝牙）协议常量与载荷编码。
  *
- * 协议要点来自公开逆向成果：gkoh/furble（MIT，最早逆向该协议的实现）与
+ * 协议要点来自公开协议实现：gkoh/furble（MIT，较早上报该协议的实现）与
  * hurui200320/nsg、Octopustank/HarmoNiLink 的公开协议分析。
  * 本文件是按协议事实独立编写的实现（未复制上述项目的源代码），以便本工程
  * 继续保持 Apache-2.0 授权。
@@ -279,6 +279,33 @@ object NikonGeoPayload {
 }
 
 /**
+ * LSS 控制点（2008）的三字节请求。
+ *
+ * 字段顺序按协议事实编码为「时间 / 定位 / 连接」；定位值 1 表示请求一次定位，
+ * 2 表示请求 GPS 定位。只有长度恰好为 3 且每个字段都在 0..2 时才认，
+ * 避免把两字节握手回执当成定位请求。
+ */
+data class NikonLssControlPoint(
+    val timeRequest: Int,
+    val locationRequest: Int,
+    val connectionRequest: Int
+) {
+    val wantsLocation: Boolean get() = locationRequest == 1 || locationRequest == 2
+    val wantsGpsLocation: Boolean get() = locationRequest == 2
+}
+
+object NikonLssControlPointCodec {
+    fun decode(value: ByteArray): NikonLssControlPoint? {
+        if (value.size != 3) return null
+        val time = value[0].toInt() and 0xFF
+        val location = value[1].toInt() and 0xFF
+        val connection = value[2].toInt() and 0xFF
+        if (time !in 0..2 || location !in 0..2 || connection !in 0..2) return null
+        return NikonLssControlPoint(time, location, connection)
+    }
+}
+
+/**
  * 10 字节 TIME 载荷：本地时间 + 夏令时标志 + 时区偏移。
  */
 object NikonTimePayload {
@@ -309,7 +336,7 @@ object NikonTimePayload {
     }
 }
 
-/** SnapBridge 风格的控制器名称：Android_<机型>_<四位随机>，最长 32 字节。 */
+/** 官方应用风格的控制器名称：Android_<机型>_<四位随机>，最长 32 字节。 */
 object NikonControllerName {
     fun generate(model: String): String {
         val cleaned = model.replace(Regex("[^\\x21-\\x7e]"), "_")

@@ -1,5 +1,8 @@
 package com.lutcamera.lutcamerapro.ui.douk
 
+import com.lutcamera.lutcamerapro.network.NikonPtpClient
+import com.lutcamera.lutcamerapro.network.NikonSessionRole
+
 /**
  * 尼康 Z 卡口机型能力表。
  *
@@ -7,12 +10,17 @@ package com.lutcamera.lutcamerapro.ui.douk
  *
  * - **较早机型**（Z7II / Z6II / Z7 / Z6 / Z5 / Z50 / Zfc / Z30）：网络菜单里只有
  *   「连接至智能设备 → Wi-Fi 连接」，相机自己开热点（AP 直连）。原生菜单不提供 STA 模式，
- *   也没有「USB 数据连接」菜单（插线默认就是 PTP）。
+ *   也没有「USB 数据连接」菜单（插线默认就是 PTP）。旧 Z 加入本地 Wi‑Fi/手机热点时，
+ *   相机端必须走「连接至计算机（照相机控制）」，对应 PTP/IP 的 Computer 受限会话。
  * - **较新机型**（Z9 / Z8 / Z6III / Z5II / Zf / Z50II / ZR）：菜单扩成
  *   「配对（Bluetooth） / 选择照片以上传 / Wi-Fi 连接（AP mode） / Wi-Fi 连接（STA mode） /
  *   关机时上传」。STA 让相机加入手机所在的路由器，不用切热点；蓝牙用于定位推送；
  *   USB 则要在「设定菜单 → USB 数据连接」里先选 MTP/PTP，否则只被识别成读卡器。
- * - **单反**（D6 / D780）：只有 USB PTP 可用；无线要靠 WT 传输器，不走机身自带 Wi-Fi。
+ * - **单反**（D6 / D780 / D810 / D850）：主要走 USB PTP；无线要靠 WT 传输器，不走机身自带 Wi-Fi。
+ *
+ * 连接会话不是「机型越新功能越多」这么简单：旧 Z 在本地 Wi‑Fi/手机热点下只能进
+ * Computer 会话，能读图但删除/写入/GPS 会被拒；切到相机热点反而进 SmartDevice，
+ * 功能完整。新 Z 两种拓扑都可以进 SmartDevice。
  *
  * 机型字符串取自 PTP `GetDeviceInfo`，尼康写法不统一（`Z 50_2` / `Z50_2` / `Z 6_3`），
  * 所以识别前统一去掉空格与下划线。
@@ -57,29 +65,33 @@ object NikonModelSpec {
     )
 
     private val second = listOf(
-        Spec("z72", "Z7II", Gen.SECOND, sta = true, usbMtpMenu = false, bleGps = false,
-            note = "优先直连热点；STA 要在「设定菜单 → 连接至 PC」选照相机控制，控制通道受限"),
-        Spec("z62", "Z6II", Gen.SECOND, sta = true, usbMtpMenu = false, bleGps = false,
-            note = "优先直连热点；USB 插线即 PTP，没有 USB 数据连接菜单"),
-        Spec("z7", "Z7", Gen.SECOND, sta = true, usbMtpMenu = false, bleGps = false,
-            note = "优先直连热点；STA 走「连接至 PC」，不推荐"),
-        Spec("z6", "Z6", Gen.SECOND, sta = true, usbMtpMenu = false, bleGps = false,
-            note = "优先直连热点；STA 走「连接至 PC」，不推荐"),
-        Spec("z5", "Z5", Gen.SECOND, sta = true, usbMtpMenu = false, bleGps = false,
-            note = "优先直连热点；STA 走「连接至 PC」，不推荐"),
-        Spec("z50", "Z50", Gen.SECOND, sta = true, usbMtpMenu = false, bleGps = false,
-            note = "优先直连热点；STA 走「连接至 PC」，不推荐"),
-        Spec("zfc", "Z fc", Gen.SECOND, sta = true, usbMtpMenu = false, bleGps = false,
-            note = "优先直连热点；STA 走「连接至 PC」，不推荐"),
-        Spec("z30", "Z30", Gen.SECOND, sta = true, usbMtpMenu = false, bleGps = false,
-            note = "优先直连热点；STA 走「连接至 PC」，不推荐")
+        Spec("z72", "Z7II", Gen.SECOND, sta = true, usbMtpMenu = false, bleGps = true,
+            note = "相机热点走 SmartDevice；本地 Wi‑Fi/手机热点走 Computer 受限会话；蓝牙定位只在 SmartDevice 下可用"),
+        Spec("z62", "Z6II", Gen.SECOND, sta = true, usbMtpMenu = false, bleGps = true,
+            note = "相机热点走 SmartDevice；本地 Wi‑Fi/手机热点走 Computer 受限会话；USB 插线即 PTP，没有 USB 数据连接菜单"),
+        Spec("z7", "Z7", Gen.SECOND, sta = true, usbMtpMenu = false, bleGps = true,
+            note = "相机热点走 SmartDevice；本地 Wi‑Fi/手机热点需在相机选「连接至 PC」，只给受限读权限"),
+        Spec("z6", "Z6", Gen.SECOND, sta = true, usbMtpMenu = false, bleGps = true,
+            note = "相机热点走 SmartDevice；本地 Wi‑Fi/手机热点需在相机选「连接至 PC」，只给受限读权限"),
+        Spec("z5", "Z5", Gen.SECOND, sta = true, usbMtpMenu = false, bleGps = true,
+            note = "相机热点走 SmartDevice；本地 Wi‑Fi/手机热点需在相机选「连接至 PC」，只给受限读权限"),
+        Spec("z50", "Z50", Gen.SECOND, sta = true, usbMtpMenu = false, bleGps = true,
+            note = "相机热点走 SmartDevice；本地 Wi‑Fi/手机热点需在相机选「连接至 PC」，只给受限读权限"),
+        Spec("zfc", "Z fc", Gen.SECOND, sta = true, usbMtpMenu = false, bleGps = true,
+            note = "相机热点走 SmartDevice；本地 Wi‑Fi/手机热点需在相机选「连接至 PC」，只给受限读权限"),
+        Spec("z30", "Z30", Gen.SECOND, sta = true, usbMtpMenu = false, bleGps = true,
+            note = "相机热点走 SmartDevice；本地 Wi‑Fi/手机热点需在相机选「连接至 PC」，只给受限读权限")
     )
 
     private val dslr = listOf(
         Spec("d6", "D6", Gen.DSLR, sta = false, usbMtpMenu = true, bleGps = false,
             note = "无线需 WT-6 传输器；机身自带 Wi-Fi 不提供 PTP/IP 智能设备模式"),
         Spec("d780", "D780", Gen.DSLR, sta = false, usbMtpMenu = true, bleGps = false,
-            note = "USB PTP 可用；无线同样依赖 WT 传输器")
+            note = "USB PTP 可用；无线同样依赖 WT 传输器"),
+        Spec("d850", "D850", Gen.DSLR, sta = false, usbMtpMenu = true, bleGps = false,
+            note = "USB PTP 可用；RAW/JPEG 组合码与 D810 不同；无线依赖 WT 传输器"),
+        Spec("d810", "D810", Gen.DSLR, sta = false, usbMtpMenu = true, bleGps = false,
+            note = "USB PTP 可用；有独立的 RAW/JPEG 组合映射；无线依赖 WT 传输器")
     )
 
     val catalog: List<Spec> = third + second + dslr
@@ -99,6 +111,9 @@ object NikonModelSpec {
     private val aliases = mapOf(
         "z50ii" to "z502",
         "z5ii" to "z52",
+        // Z5IIC 在官方连接枚举里缺失，但能力表和 8MP 路由按 Z5II 处理；这里也归到 Z5II，
+        // 避免它落到未知机型后被旧 Z 的 Computer 会话规则误伤。
+        "z5iic" to "z52",
         "z6ii" to "z62",
         "z6iii" to "z63",
         "z7ii" to "z72"
@@ -148,6 +163,19 @@ object NikonModelSpec {
             .maxByOrNull { it.id.length }
     }
 
+    /**
+     * 按「机型 + 实际拓扑」决定 PTP/IP 会话角色。
+     *
+     * 旧 Z 的相机热点是 SmartDevice；本地 Wi‑Fi/手机热点只能走相机的
+     * 「连接至计算机」向导，对应 Computer 受限会话。新 Z 和未知机型默认
+     * SmartDevice，若相机实际回的是受限命令集，连接层会再按真实能力降级。
+     */
+    fun sessionRole(spec: Spec?, mode: NikonPtpClient.ConnectionMode): NikonSessionRole? = when (mode) {
+        NikonPtpClient.ConnectionMode.CAMERA_AP -> NikonSessionRole.SMART_DEVICE
+        NikonPtpClient.ConnectionMode.PHONE_HOTSPOT, NikonPtpClient.ConnectionMode.ROUTER ->
+            if (spec?.gen == Gen.SECOND) NikonSessionRole.COMPUTER else NikonSessionRole.SMART_DEVICE
+    }
+
     /** 三种无线/有线方式的机型专属步骤。 */
     fun steps(spec: Spec?, mode: ConnectMode): String = when (mode) {
         ConnectMode.WIFI_STA -> when {
@@ -156,7 +184,8 @@ object NikonModelSpec {
                     "加入后 IP 由路由器/热点分配，点「搜索相机设备」会自动探测 15740 端口。"
             spec?.gen == Gen.SECOND ->
                 "${spec.label} 优先用「Wi-Fi AP 直连」。想走 STA 要在设定菜单 → 连接至 PC，类型选「照相机控制」，" +
-                    "让相机连同一个 Wi-Fi 或手机热点（不推荐：这个模式下机身对第三方开放的控制指令受限）。"
+                    "让相机连同一个 Wi-Fi 或手机热点；这条路径是 Computer 受限会话：能读图，但不能删除/写入机内文件，" +
+                    "也不能推 GPS。要完整控制请改用相机热点。"
             else ->
                 "STA 需要机身菜单里有「Wi-Fi STA」这一项：在网络菜单 → 连接至智能设备 → Wi-Fi STA 里让相机连同一个 Wi-Fi 或热点；" +
                     "菜单里只有「Wi-Fi 连接」的机型请改用「Wi-Fi AP 直连」。"
@@ -179,9 +208,10 @@ object NikonModelSpec {
 
         ConnectMode.BLUETOOTH -> if (spec?.bleGps == true)
             "${spec.label}：网络菜单 → 连接至智能设备 → 配对（Bluetooth）→ 开始配对，保持蓝牙连接项为 ON；" +
-                "配对成功后本机可把手机定位推给相机，拍出的照片带 GPS。"
+                "配对成功后本机可把手机定位推给相机，拍出的照片带 GPS。" +
+                (if (spec?.gen == Gen.SECOND) " 旧 Z 的蓝牙定位只在相机热点/SmartDevice 会话下有效；本地 Wi‑Fi 的电脑会话不能推 GPS。" else "")
         else
-            "蓝牙 GPS 推送要求机身的蓝牙提供标准 BLE 定位通道；只在 SnapBridge 里配对的机型推不了，请用 SnapBridge 管理定位。"
+            "${spec?.label ?: "该机型"} 的蓝牙没有标准 BLE 定位通道；请改用「连接至智能设备 → Wi‑Fi」让本机通过 PTP 推送 GPS。"
     }
 
     /** 机型明确不支持某方式时返回一句拦截提示，支持则返回 null。 */
@@ -191,7 +221,8 @@ object NikonModelSpec {
             ConnectMode.WIFI_STA -> if (!spec.sta) "${spec.label} 不支持 STA 模式" else null
             ConnectMode.WIFI_AP -> if (!spec.ap) "${spec.label} 不带机身 Wi-Fi 直连" else null
             ConnectMode.USB_PTP -> null
-            ConnectMode.BLUETOOTH -> if (!spec.bleGps) "${spec.label} 的蓝牙不能推 GPS" else null
+            ConnectMode.BLUETOOTH -> if (!spec.bleGps)
+                "${spec.label} 的蓝牙不能推 GPS；改用 Wi‑Fi 连接后由 PTP 推送" else null
         }
     }
 
@@ -200,12 +231,23 @@ object NikonModelSpec {
         append(
             when (spec.gen) {
                 Gen.THIRD -> "支持 STA 局域网"
-                Gen.SECOND -> "推荐直连热点（STA 要走「连接至 PC」）"
+                Gen.SECOND -> "相机热点可完整控制；本地 Wi‑Fi/手机热点走电脑受限会话"
                 Gen.DSLR -> "无线需 WT 传输器"
             }
         )
         append(" · ")
-        append(if (spec.bleGps) "蓝牙可推 GPS" else "蓝牙仅 SnapBridge")
+        if (spec.bleGps) {
+            append(if (spec.gen == Gen.SECOND) "蓝牙可推 GPS（相机热点会话）" else "蓝牙可推 GPS")
+        } else {
+            append("蓝牙不支持 GPS 推送")
+        }
+        append(
+            when (spec.gen) {
+                Gen.THIRD -> " · Wi‑Fi PTP 可推 GPS"
+                Gen.SECOND -> " · Wi‑Fi PTP 可推 GPS（仅相机热点）"
+                Gen.DSLR -> " · USB PTP 可推 GPS"
+            }
+        )
         if (spec.usbMtpMenu) {
             append(" · USB 需选连接至计算机")
         }

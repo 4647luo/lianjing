@@ -16,9 +16,10 @@ import java.net.NetworkInterface
  * 关掉 Wi-Fi —— 用户看到的是「相机上显示连接失败」。
  *
  * 选路优先级：
- * 1. 已经在相机子网的现成 Wi-Fi 网络（最快，绝大多数情况走这里）
- * 2. 主动 requestNetwork 要一个同子网的 Wi-Fi 网络（路由器/系统层把热点藏起来时兜底）
- * 3. 都没有 → 默认路由，并在上层给出「手机不在相机网段」的明确提示
+ * 1. 本次由 CameraHotspot 主动入网拿到的 Network（最可靠，直接绑这条）
+ * 2. 已经在相机子网的现成 Wi-Fi 网络（手动在系统里连过相机热点时走这里）
+ * 3. 主动 requestNetwork 要一个同子网的 Wi-Fi 网络（路由器/系统层把热点藏起来时兜底）
+ * 4. 都没有 → 默认路由，并在上层给出「手机不在相机网段」的明确提示
  */
 object CameraRouteResolver {
 
@@ -29,7 +30,7 @@ object CameraRouteResolver {
         val validated: Boolean,
         val localNets: String
     ) {
-        enum class Source { EXISTING_NETWORK, REQUESTED_NETWORK, DEFAULT }
+        enum class Source { HELD_NETWORK, EXISTING_NETWORK, REQUESTED_NETWORK, DEFAULT }
 
         val bound: Boolean get() = network != null
 
@@ -45,7 +46,11 @@ object CameraRouteResolver {
         val cm = context.applicationContext
             .getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
 
-        var network: Network? = CameraLanProbe.networkForIp(context, cameraIp)?.network
+        // 应用内主动入网拿到的 Network 是最可靠的一条：WifiNetworkSpecifier 的网络
+        // 有时不会出现在 allNetworks 里，再去找「现成网络」会找不到，进而误发第二次请求。
+        val held = CameraHotspot.heldNetwork()
+        val heldMatches = held != null && CameraLanProbe.networkContains(context, held, cameraIp)
+        var network: Network? = if (heldMatches) held else CameraLanProbe.networkForIp(context, cameraIp)?.network
         // 兜底校验：VPN 网络带 Wi-Fi 传输时也会被子网匹配命中，但它会把包吞进 tun，
         // 相机收不到（日志表现为出口 172.17.x.x + ECONNABORTED）。这类网络直接作废。
         if (network != null) {
@@ -55,7 +60,11 @@ object CameraRouteResolver {
                 caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
             if (!usable) network = null
         }
-        var source = if (network != null) Route.Source.EXISTING_NETWORK else Route.Source.DEFAULT
+        var source = when {
+            network != null && network == held -> Route.Source.HELD_NETWORK
+            network != null -> Route.Source.EXISTING_NETWORK
+            else -> Route.Source.DEFAULT
+        }
 
         if (network == null) {
             network = CameraNetworkBinder.requestCameraNetwork(context, cameraIp)

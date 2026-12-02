@@ -1,8 +1,10 @@
 package com.lutcamera.lutcamerapro.network
 
 import android.content.Context
+import android.net.Network
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
+import android.os.Build
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -16,14 +18,14 @@ import java.util.Collections
 /**
  * 相机 PTP/IP 服务的 mDNS 发现。
  *
- * 参考 Imaging Console（com.dongzhang.zconsole）：它同时浏览 `_ptpip._tcp` 与 `_ptp._tcp`
- * 两个服务类型，用 resolveService 拿到 host/port（TXT 里形如 `tcp/15740`），拿不到再退回
- * 192.168.1.1 / 192.168.1.10 / 192.168.0.1 / 192.168.0.10 四个固定地址。
+ * 同时浏览 `_ptpip._tcp` 与 `_ptp._tcp` 两个服务类型，用 resolveService 拿到 host/port
+ * （TXT 里形如 `tcp/15740`），拿不到再退回 192.168.1.1 / 192.168.1.10 /
+ * 192.168.0.1 / 192.168.0.10 四个固定地址。
  *
  * 对我们最有价值的是「机身到底报了什么地址」：二代机身（Z6II/Z7II 这类）换网段、
  * 或 DHCP 没按 .1 分配时，靠网关猜会连到错误地址上，最后表现为「端口没开」。
  */
-object PtpIpDiscovery {
+object PtpDiscovery {
 
     /** 尼康 PTP/IP 的 Bonjour 服务类型，两种都见过，必须一起浏览。 */
     val SERVICE_TYPES = listOf("_ptpip._tcp", "_ptp._tcp")
@@ -51,7 +53,11 @@ object PtpIpDiscovery {
      * @param timeoutMs 最长浏览窗口；机身开始广播后通常 300–800ms 内就能看到
      * @return 解析成功的服务列表；没有发现返回空列表
      */
-    suspend fun discover(context: Context, timeoutMs: Long = 2500): List<Service> =
+    suspend fun discover(
+        context: Context,
+        timeoutMs: Long = 2500,
+        network: Network? = null
+    ): List<Service> =
         withContext(Dispatchers.IO) {
             val nsd = context.applicationContext
                 .getSystemService(Context.NSD_SERVICE) as? NsdManager ?: return@withContext emptyList()
@@ -89,7 +95,24 @@ object PtpIpDiscovery {
 
                     override fun onServiceLost(info: NsdServiceInfo) = Unit
                 }
-                runCatching { nsd.discoverServices(type, NsdManager.PROTOCOL_DNS_SD, listener) }
+                val startedOk = if (network != null && Build.VERSION.SDK_INT >= 33) {
+                    // API 33+ 把 mDNS 绑到相机所在的 Wi-Fi，否则系统会按默认网络
+                    // （常常是蜂窝）去发现，相机热点上的服务永远收不到。
+                    runCatching {
+                        nsd.discoverServices(
+                            type,
+                            NsdManager.PROTOCOL_DNS_SD,
+                            network,
+                            context.mainExecutor,
+                            listener
+                        )
+                    }
+                } else {
+                    runCatching {
+                        nsd.discoverServices(type, NsdManager.PROTOCOL_DNS_SD, listener)
+                    }
+                }
+                startedOk
                     .onSuccess { started.add(listener) }
                     .onFailure {
                         com.lutcamera.lutcamerapro.log.DoukLog.w(
@@ -122,8 +145,12 @@ object PtpIpDiscovery {
     /**
      * 只要地址列表的便捷入口：连接前和端口探测并发跑，拿到机身上报的真实 IP 再补探一次。
      */
-    suspend fun endpoints(context: Context, timeoutMs: Long = 1500): List<String> =
-        discover(context, timeoutMs).map { it.host }.distinct()
+    suspend fun endpoints(
+        context: Context,
+        timeoutMs: Long = 1500,
+        network: Network? = null
+    ): List<String> =
+        discover(context, timeoutMs, network).map { it.host }.distinct()
 
     private suspend fun resolve(nsd: NsdManager, info: NsdServiceInfo): Service? {
         val channel = Channel<NsdServiceInfo>(1)

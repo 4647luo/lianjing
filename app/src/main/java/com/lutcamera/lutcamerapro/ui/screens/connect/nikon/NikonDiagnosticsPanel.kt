@@ -33,6 +33,8 @@ fun NikonDiagnosticsPanel(vm: NikonViewModel, ip: String, onIp: (String) -> Unit
     val camera by vm.actualCameraLabel.collectAsStateWithLifecycle()
     val stats by vm.liveMetrics.collectAsStateWithLifecycle()
     val live by vm.isLiveViewActive.collectAsStateWithLifecycle()
+    val restrictedSession by vm.restrictedSession.collectAsStateWithLifecycle()
+    val sessionPlan by vm.sessionPlan.collectAsStateWithLifecycle()
     var advanced by remember { mutableStateOf(false) }
     var choice by remember { mutableStateOf<Long?>(null) }
     val desc = vm.compressionDesc
@@ -81,6 +83,9 @@ fun NikonDiagnosticsPanel(vm: NikonViewModel, ip: String, onIp: (String) -> Unit
             if (vm.scanning) Text("发现广播中的 PTP 设备；不广播的相机需要手动输入 IP。", fontSize = 12.sp)
             if (camera.isNotBlank()) Text(camera, fontSize = 12.sp)
             Text(stage, fontSize = 12.sp)
+            if (vm.isConnected) {
+                sessionPlan?.let { Text("PTP 会话：${it.label}", fontSize = 12.sp) }
+            }
             if (stage.contains("InitFail 1")) {
                 Text("相机已收到连接请求，但拒绝了这次的应用身份。已有旧日志时先恢复原身份；" +
                     "找不到旧日志就换一个新身份，让相机重新弹一次配对确认。", fontSize = 12.sp)
@@ -94,9 +99,17 @@ fun NikonDiagnosticsPanel(vm: NikonViewModel, ip: String, onIp: (String) -> Unit
                 }
             }
             if (vm.pairingMessage.isNotBlank()) Text(vm.pairingMessage, fontSize = 13.sp)
-            if (vm.isConnected && !vm.ptpClient.canControlCamera) {
-                Text("电脑配对（Z30 实验功能）", style = MaterialTheme.typography.titleSmall)
-                Text("保持相机停在电脑配对页面。请求验证码后，核对相机和手机的数字。", fontSize = 12.sp)
+            if (vm.isConnected && restrictedSession) {
+                Text("电脑受限会话", style = MaterialTheme.typography.titleSmall)
+                Text(
+                    "相机停在「连接至计算机」向导，只开放图库读取；删除、写入机内文件、取景控制和 GPS 推送都会被机身拒绝。" +
+                        "要完整控制，请把相机改成「连接至智能设备」并用相机热点连接。",
+                    fontSize = 12.sp
+                )
+                sessionPlan?.reason?.takeIf { it.isNotBlank() }?.let { Text(it, fontSize = 12.sp) }
+            } else if (vm.isConnected && !vm.ptpClient.canControlCamera) {
+                Text("相机配对", style = MaterialTheme.typography.titleSmall)
+                Text("保持相机停在配对/智能设备页面。请求验证码后，核对相机和手机的数字。", fontSize = 12.sp)
                 if (vm.pairingCode == null) {
                     Button(enabled = !vm.pairingBusy, onClick = vm::startPairing) { Text("开始配对 / 请求验证码") }
                 } else {

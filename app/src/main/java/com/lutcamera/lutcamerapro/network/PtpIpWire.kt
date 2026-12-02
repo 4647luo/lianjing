@@ -64,7 +64,9 @@ internal object PtpIpWire {
                     params: IntArray = intArrayOf(), outgoing: ByteArray? = null,
                     maxData: Int = MAX_DATA, trace: (String, ByteArray) -> Unit = { _, _ -> },
                     onDataProgress: (copied: Long, total: Long) -> Unit = { _, _ -> },
-                    beforeRead: () -> Unit = {}): Result {
+                    beforeRead: () -> Unit = {},
+                    /** 非空时数据包直接写入这个流，不在内存里攒整份文件；此时 Result.data 为空。 */
+                    dataSink: OutputStream? = null): Result {
         fun send(bytes: ByteArray) {
             trace("TX_ATTEMPT", bytes)
             output.write(bytes)
@@ -82,6 +84,7 @@ internal object PtpIpWire {
         }
         output.flush()
         val data = ByteArrayOutputStream()
+        var copied = 0L
         var expected: Long? = null
         var ended = false
         while (true) {
@@ -92,10 +95,10 @@ internal object PtpIpWire {
                     val r = response(p)
                     if (r.transaction != id) throw IOException("PTP/IP transaction mismatch")
                     // Z30 may send StartData(0), then an error response without EndData.
-                    val emptyError = r.code != 0x2001 && expected == 0L && data.size() == 0
-                    if (expected != null && !emptyError && (!ended || data.size().toLong() != expected))
+                    val emptyError = r.code != 0x2001 && expected == 0L && copied == 0L
+                    if (expected != null && !emptyError && (!ended || copied != expected))
                         throw IOException("Incomplete PTP/IP data phase")
-                    return Result(r, data.toByteArray())
+                    return Result(r, if (dataSink == null) data.toByteArray() else ByteArray(0))
                 }
                 9 -> {
                     if (p.size != 20 || b.getInt(8) != id || expected != null)
@@ -107,11 +110,13 @@ internal object PtpIpWire {
                 10, 12 -> {
                     if (p.size < 12 || b.getInt(8) != id || expected == null || ended)
                         throw IOException("Invalid PTP/IP data packet")
-                    if (data.size().toLong() + p.size - 12 > expected)
+                    val chunk = p.size - 12
+                    if (copied + chunk > expected)
                         throw IOException("PTP/IP data exceeds declared length")
-                    data.write(p, 12, p.size - 12)
+                    if (dataSink != null) dataSink.write(p, 12, chunk) else data.write(p, 12, chunk)
+                    copied += chunk
                     ended = type(p) == 12
-                    onDataProgress(data.size().toLong(), expected ?: 0L)
+                    onDataProgress(copied, expected ?: 0L)
                 }
                 13 -> { send(packet(14)); output.flush() }
                 else -> throw IOException("Unexpected PTP/IP packet type ${type(p)}")
@@ -163,9 +168,56 @@ internal object PtpIpWire {
 
     data class DeviceInfo(val manufacturer: String, val model: String, val firmware: String,
                           val serial: String, val operations: Set<Int>, val properties: Set<Int>)
+
+    /**
+     * 受限会话的两种形态，不能混为一谈：
+     * - COMPUTER：相机停在「连接至计算机」向导里，能读图但拒绝删除/写入/控制；
+     * - PAIRING：相机只公布 0x952B/0x935A 这一小组命令，在等用户确认配对。
+     */
+    enum class RestrictedKind { NONE, COMPUTER, PAIRING }
+
+    /** Computer 受限会话里实测可用的读取/查询命令；写入、删除、拍摄都不在其中。 */
+    private val COMPUTER_READ_OPS = setOf(
+        0x1004, // GetStorageIDs
+        0x1005, // GetStorageInfo
+        0x1006, // GetNumObjects
+        0x1007, // GetObjectHandles
+        0x1008, // GetObjectInfo
+        0x1009, // GetObject
+        0x100A, // GetThumb
+        0x1014, // GetDevicePropDesc
+        0x1015, // GetDevicePropValue
+        0x101B, // GetPartialObject
+        0x90C4  // Nikon 大缩略图
+    )
+
+    /** 任何受限会话都允许的会话管理/配对命令。 */
+    private val SESSION_OPS = setOf(0x1001, 0x1002, 0x1003, 0x952B, 0x935A, 0x9435, 0x9439)
+
     // Observed on Z30 V1.20 before full control is available. Do not infer unknown opcode semantics.
     fun restrictedNikonProfile(operations: Set<Int>): Boolean =
-        0x952b in operations && 0x935a in operations && 0x9201 !in operations && 0x9203 !in operations
+        restrictedKind(operations) != RestrictedKind.NONE
+
+    /**
+     * 仅凭操作码区分「电脑会话」和「待配对」：
+     * 电脑会话会公布一批媒体读取命令；待配对态不会。阈值取得保守，
+     * 认不出来时按待配对处理，仍可走原有配对流程。
+     */
+    fun restrictedKind(operations: Set<Int>): RestrictedKind {
+        val looksRestricted = 0x952b in operations && 0x935a in operations &&
+            0x9201 !in operations && 0x9203 !in operations
+        if (!looksRestricted) return RestrictedKind.NONE
+        val readHits = operations.count { it in COMPUTER_READ_OPS }
+        return if (readHits >= 2) RestrictedKind.COMPUTER else RestrictedKind.PAIRING
+    }
+
+    /** 受限会话里哪些操作可以放行；Computer 会放行只读媒体路径。 */
+    fun restrictedAllows(kind: RestrictedKind, opcode: Int): Boolean = when (kind) {
+        RestrictedKind.NONE -> true
+        RestrictedKind.PAIRING -> opcode in SESSION_OPS
+        RestrictedKind.COMPUTER -> opcode in SESSION_OPS || opcode in COMPUTER_READ_OPS
+    }
+
     fun pairingCode(data: ByteArray): String {
         if (data.size < 4) throw IOException("配对回复缺少四位验证码")
         val digits = data.takeLast(4).map { it.toInt() and 255 }

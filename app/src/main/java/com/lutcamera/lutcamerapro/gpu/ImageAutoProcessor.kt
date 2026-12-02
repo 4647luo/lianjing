@@ -46,7 +46,7 @@ object ImageAutoProcessor {
         borderState: BorderState? = null,
         currentXmp: XmpData? = null,
         sourceFileName: String? = null,
-        originalRelativePath: String = "Pictures/LutCameraPro/Originals",
+        originalRelativePath: String = "Pictures/连镜/Originals",
         originalMaxLongEdge: Int? = null,
         onOriginalSaved: ((String) -> Unit)? = null,
         onOutputSaved: ((String) -> Unit)? = null,
@@ -161,7 +161,7 @@ object ImageAutoProcessor {
                 }
                 coroutineContext.ensureActive()
                 val outputUri = publishToGallery(
-                    context, "LUT_PRO_$timestamp.jpg", "Pictures/LutCameraPro/Edited"
+                    context, "LUT_PRO_$timestamp.jpg", "Pictures/连镜/Edited"
                 ) { pendingUri ->
                     (context.contentResolver.openOutputStream(pendingUri)
                         ?: throw IOException("无法写入成片")).use { output ->

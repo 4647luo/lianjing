@@ -33,6 +33,24 @@ class PtpIpWireTest {
         assertFalse(PtpIpWire.restrictedNikonProfile(setOf(0x1001, 0x952b, 0x935a, 0x9201, 0x9203)))
         assertFalse(PtpIpWire.restrictedNikonProfile(emptySet()))
     }
+    @Test fun computerSessionIsReadOnlyAndNotPairing() {
+        val ops = setOf(
+            0x1001, 0x1002, 0x1003, 0x1004, 0x1005, 0x1006, 0x1007, 0x1008,
+            0x1009, 0x100a, 0x1014, 0x1015, 0x952b, 0x935a, 0x9435, 0x9439
+        )
+        assertEquals(PtpIpWire.RestrictedKind.COMPUTER, PtpIpWire.restrictedKind(ops))
+        // 图库读取要放行，删除机内文件仍要拦。
+        assertTrue(PtpIpWire.restrictedAllows(PtpIpWire.RestrictedKind.COMPUTER, 0x1009))
+        assertTrue(PtpIpWire.restrictedAllows(PtpIpWire.RestrictedKind.COMPUTER, 0x100a))
+        assertFalse(PtpIpWire.restrictedAllows(PtpIpWire.RestrictedKind.COMPUTER, 0x100b))
+        assertFalse(PtpIpWire.restrictedAllows(PtpIpWire.RestrictedKind.COMPUTER, 0x1016))
+    }
+    @Test fun minimalPairingOpsStayPairingAndDoNotAllowGalleryReads() {
+        val ops = setOf(0x1001, 0x1002, 0x1003, 0x952b, 0x935a, 0x9435, 0x9439)
+        assertEquals(PtpIpWire.RestrictedKind.PAIRING, PtpIpWire.restrictedKind(ops))
+        assertFalse(PtpIpWire.restrictedAllows(PtpIpWire.RestrictedKind.PAIRING, 0x1009))
+        assertTrue(PtpIpWire.restrictedAllows(PtpIpWire.RestrictedKind.PAIRING, 0x952b))
+    }
     @Test fun deviceInfoReadsModelAndCapabilities() {
         val b = ByteBuffer.allocate(256).order(ByteOrder.LITTLE_ENDIAN)
         fun text(value: String) { b.put((value.length + 1).toByte()); value.forEach { b.putShort(it.code.toShort()) }; b.putShort(0) }
@@ -73,6 +91,16 @@ class PtpIpWireTest {
         val result = PtpIpWire.transaction(fragmented, ByteArrayOutputStream(), 42, 0x9203)
         assertArrayEquals(byteArrayOf(1,2,3,4,5), result.data)
         assertEquals(0, fragmented.available())
+    }
+    @Test fun dataSinkWritesPayloadWithoutKeepingItInMemory() {
+        val sink = ByteArrayOutputStream()
+        val result = PtpIpWire.transaction(
+            ByteArrayInputStream(start(42, 5) + data(42, 10, byteArrayOf(1, 2)) +
+                data(42, 12, byteArrayOf(3, 4, 5)) + response()),
+            ByteArrayOutputStream(), 42, 0x9203, dataSink = sink
+        )
+        assertEquals(0, result.data.size)
+        assertArrayEquals(byteArrayOf(1, 2, 3, 4, 5), sink.toByteArray())
     }
     @Test fun busyIsACompleteResponseNotATransportFailure() {
         val result = PtpIpWire.transaction(ByteArrayInputStream(response(code=0x2019)), ByteArrayOutputStream(), 42, 0x9203)
@@ -135,9 +163,10 @@ class PtpIpWireTest {
             Socket("127.0.0.1",server.localPort).use { client ->
                 repeat(2) { i ->
                     val deadline = System.nanoTime()+3_000_000_000L
-                    val result = PtpIpWire.transaction(client.inputStream,client.outputStream,i+1,0x9203) {
-                        client.soTimeout=PtpIpWire.remainingMillis(deadline)
-                    }
+                    val result = PtpIpWire.transaction(client.inputStream,client.outputStream,i+1,0x9203,
+                        beforeRead = {
+                            client.soTimeout=PtpIpWire.remainingMillis(deadline)
+                        })
                     assertArrayEquals(byteArrayOf(7,8,9),result.data)
                 }
             }

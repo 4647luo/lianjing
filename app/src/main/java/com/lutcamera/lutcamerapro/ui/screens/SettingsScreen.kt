@@ -64,7 +64,7 @@ fun SettingsScreen(
                     color = apple.textPrimary
                 )
                 Text(
-                    text = "LutCamera Pro · 自动化调色暗房",
+                    text = "连镜 · 尼康相机工作台",
                     fontSize = 12.sp,
                     color = apple.textSecondary
                 )
