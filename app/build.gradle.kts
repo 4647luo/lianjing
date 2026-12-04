@@ -4,7 +4,6 @@ import java.util.Properties
 
 plugins {
     alias(libs.plugins.android.application)
-    alias(libs.plugins.jetbrains.kotlin.android)
     alias(libs.plugins.compose.compiler)
 }
 
@@ -41,8 +40,8 @@ fun signingProp(name: String): String =
 
 android {
     namespace = "com.lutcamera.lutcamerapro"
-    // 回退到 34，与你的 Gradle 插件 8.5.1 完美匹配
-    compileSdk = 35
+    // Haze 2.1 的 AAR metadata 要求使用方至少 compileSdk 37。
+    compileSdk = 37
     // LibRaw master 用 NDK r28 的 clang 编译；本机 SDK 里固定使用这个版本。
     ndkVersion = "28.2.13676358"
 
@@ -51,8 +50,8 @@ android {
         minSdk = 29
         // 回退到 34
         targetSdk = 34
-        versionCode = 182
-        versionName = "1.4.0"
+        versionCode = 204
+        versionName = "1.5.0"
 
         // 手机端只打包 arm64；LibRaw 静态库按 ABI 单独编译，减少构建时间和包体。
         ndk {
@@ -102,11 +101,10 @@ android {
         }
     }
     compileOptions {
-        sourceCompatibility = JavaVersion.VERSION_1_8
-        targetCompatibility = JavaVersion.VERSION_1_8
-    }
-    kotlinOptions {
-        jvmTarget = "1.8"
+        // AGP 9 的默认 Kotlin/Java 目标已切到 11；Haze 2.1 与 Compose 1.12
+        // 也以 JVM 11 编译，继续用 1.8 会在内联调用处直接报错。
+        sourceCompatibility = JavaVersion.VERSION_11
+        targetCompatibility = JavaVersion.VERSION_11
     }
     buildFeatures {
         compose = true
@@ -121,18 +119,6 @@ android {
 }
 
 dependencies {
-    // Haze 1.5.4 会把 androidx.activity 抬到 1.10.1（要求 compileSdk 35）。
-    // 本项目仍用 AGP 8.5.1 + compileSdk 34，Haze 代码本身没有用到 1.10 的 API，
-    // 所以把 activity 三个构件锁回项目原有的 1.9.0，避免为了模糊去改整条构建链。
-    configurations.all {
-        resolutionStrategy {
-            force(
-                "androidx.activity:activity:1.9.0",
-                "androidx.activity:activity-ktx:1.9.0",
-                "androidx.activity:activity-compose:1.9.0"
-            )
-        }
-    }
     implementation("com.google.code.gson:gson:2.10.1")
     // 日志门面 + 文件日志 + 崩溃收集 + 网络日志
     implementation("com.jakewharton.timber:timber:5.0.1")
@@ -147,22 +133,25 @@ dependencies {
     // 引入完整的 Material 扩展图标库
     implementation("androidx.compose.material:material-icons-extended")
     // 弃用可能包含超前 Alpha 版本的 libs.xxx，直接指定 100% 兼容 API 34 的稳定版
-    implementation("androidx.core:core-ktx:1.13.1")
-    implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.2")
+    implementation("androidx.core:core-ktx:1.19.1")
+    implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.11.1")
     // collectAsStateWithLifecycle：页面不在前台时停收 StateFlow，省电也少无用重组
-    implementation("androidx.lifecycle:lifecycle-runtime-compose:2.8.2")
-    implementation("androidx.activity:activity-compose:1.9.0")
+    implementation("androidx.lifecycle:lifecycle-runtime-compose:2.11.1")
+    implementation("androidx.activity:activity-compose:1.13.0")
 
-    // 使用稳定的 Compose BOM，统一锁定 UI 库的稳定版本
-    implementation(platform("androidx.compose:compose-bom:2024.12.01"))
+    // Haze 2.1 以 Compose 1.12.2 编译；用 2026.09.00 BOM 对齐到 1.12.x，
+    // 避免直接落到 1.13.0 后引入未验证的 Compose 行为变化。
+    implementation(platform("androidx.compose:compose-bom:2026.09.00"))
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.ui:ui-graphics")
     implementation("androidx.compose.ui:ui-tooling-preview")
     implementation("androidx.compose.material3:material3")
 
-    // 真正的背景高斯模糊：Haze 用 RenderNode + RenderEffect 把卡片/底栏后面的内容模糊，
-    // 不是靠半透明+渐变模拟。0.6.1 对应 Compose 1.6（当前 BOM 2024.04.01）。
-    implementation("dev.chrisbanes.haze:haze:1.2.0")
+    // Haze 2.1：普通卡片的真实模糊仍走 haze-blur；折射玻璃改用 Backdrop。
+    implementation("dev.chrisbanes.haze:haze:2.1.0")
+    implementation("dev.chrisbanes.haze:haze-blur:2.1.0")
+    // Backdrop（Kyant0/AndroidLiquidGlass）：底栏与浮层的液体折射玻璃。
+    implementation("io.github.kyant0:backdrop:2.0.1")
 
     // 我们新增的页面导航依赖
     implementation("androidx.navigation:navigation-compose:2.7.7")
@@ -178,7 +167,7 @@ dependencies {
     testImplementation(libs.junit)
     androidTestImplementation(libs.androidx.junit)
     androidTestImplementation(libs.androidx.espresso.core)
-    androidTestImplementation(platform("androidx.compose:compose-bom:2024.04.01"))
+    androidTestImplementation(platform("androidx.compose:compose-bom:2026.09.00"))
     androidTestImplementation("androidx.compose.ui:ui-test-junit4")
     debugImplementation("androidx.compose.ui:ui-tooling")
     debugImplementation("androidx.compose.ui:ui-test-manifest")

@@ -165,6 +165,12 @@ object ImageDecode {
         val opts = BitmapFactory.Options().apply {
             inSampleSize = sample
             inPreferredConfig = Bitmap.Config.ARGB_8888
+            // 相机内嵌预览可能带 Adobe RGB / Display P3 的 ICC。以前直接按原始
+            // 数值读像素，再在 sRGB 里套滤镜，会把广色域当成 sRGB 解释，颜色明显发艳/发绿。
+            // 这里统一让系统在解码时转成 sRGB，后面的曲线和 LUT 才有同一套基准。
+            if (Build.VERSION.SDK_INT >= 26) {
+                inPreferredColorSpace = ColorSpace.get(ColorSpace.Named.SRGB)
+            }
         }
         val bmp = BitmapFactory.decodeByteArray(payload, 0, payload.size, opts) ?: return null
         bmp.asImageBitmap()
@@ -231,6 +237,24 @@ object ImageDecode {
         )
         probe.recycle()
         gain || csHdr || hasHdrMarker(file)
+    }.getOrDefault(false)
+
+    /**
+     * 手机相册的图在点开前做一次轻量 HDR 预扫：只读前 1MB 找 XMP 标记，
+     * 不复制整张文件。命中时查看页可以直接进 HDR，不再先显示 SDR 缩略图。
+     */
+    fun probeHdrUri(context: android.content.Context, uri: android.net.Uri): Boolean = runCatching {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return@runCatching false
+        val head = ByteArray(1024 * 1024)
+        var n = 0
+        context.contentResolver.openInputStream(uri)?.use { input ->
+            while (n < head.size) {
+                val r = input.read(head, n, head.size - n)
+                if (r <= 0) break
+                n += r
+            }
+        }
+        HDR_MARKERS.any { indexOfAsciiIgnoreCase(head, n, it) }
     }.getOrDefault(false)
 
     /** Ultra HDR 的「底图 + 增益图」组合，以及 ISO 21496-1 的完整元数据。 */

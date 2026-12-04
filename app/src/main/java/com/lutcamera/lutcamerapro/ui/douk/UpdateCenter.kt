@@ -547,12 +547,48 @@ object UpdateCenter {
      * 总量优先取 Content-Length，拿不到就用 Release 清单里的 apkSize，
      * 这样 GitHub 走 chunked 传输时进度条照样会动。
      */
+    /**
+     * 下载 APK：先直连 GitHub，连不上或卡住就换反代镜像重试。
+     *
+     * 国内直连 objects.githubusercontent.com 经常握手成功但一个字节也下不来，
+     * 所以这里对「网络类失败」自动换下一个地址；签名/版本校验这类错误不重试。
+     */
     suspend fun download(
         context: Context,
         info: Info,
         onProgress: (Progress) -> Unit
-    ): File = withContext(Dispatchers.IO) {
+    ): File {
         val apkUrl = info.apkUrl?.trim().orEmpty()
+        val candidates = GitHubUpdateChecker.mirrorCandidates(apkUrl)
+        var lastError: Throwable? = null
+        for ((index, url) in candidates.withIndex()) {
+            try {
+                return downloadFrom(context, info, url, onProgress)
+            } catch (t: Throwable) {
+                if (t is kotlinx.coroutines.CancellationException) throw t
+                val retryable = t is java.io.IOException ||
+                    t.message?.startsWith("下载") == true ||
+                    t.message?.contains("卡住") == true
+                if (!retryable) throw t
+                lastError = t
+                if (index < candidates.size - 1) {
+                    com.lutcamera.lutcamerapro.log.DoukLog.w(
+                        "UpdateCenter", "MIRROR_RETRY",
+                        "from" to url,
+                        "err" to t.message
+                    )
+                }
+            }
+        }
+        throw lastError ?: IllegalStateException("下载失败")
+    }
+
+    private suspend fun downloadFrom(
+        context: Context,
+        info: Info,
+        apkUrl: String,
+        onProgress: (Progress) -> Unit
+    ): File = withContext(Dispatchers.IO) {
         // 只接受 https：以前允许 http，局域网里被劫持就能塞一个别的安装包进来。
         require(apkUrl.startsWith("https://")) { "APK 地址必须是 https 直链" }
         require(info.apkSize <= BoundedIo.MAX_UPDATE_APK_BYTES) { "更新包超过 128MB 上限" }
@@ -571,7 +607,15 @@ object UpdateCenter {
             .get()
             .build()
 
-        downloadClient.newCall(request).execute().use { response ->
+        // 镜像线路把读超时收紧：卡住就尽快换下一个，而不是干等 30 秒。
+        val isMirror = GitHubUpdateChecker.MIRRORS.any { apkUrl.startsWith(it) }
+        val client = if (isMirror) {
+            downloadClient.newBuilder().readTimeout(12, TimeUnit.SECONDS).build()
+        } else {
+            downloadClient
+        }
+
+        client.newCall(request).execute().use { response ->
             if (!response.isSuccessful) error("下载返回 HTTP ${response.code}")
             val body = response.body ?: error("下载返回空响应")
             val total = sequenceOf(response.header("Content-Length")?.toLongOrNull(), body.contentLength(), info.apkSize)

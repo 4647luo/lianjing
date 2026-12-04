@@ -66,9 +66,15 @@ internal fun PicCtrlPage(vm: NikonViewModel, onBack: () -> Unit) {
 
     var targetSlot by remember { mutableIntStateOf(1) }
     var tuneSlot by remember { mutableIntStateOf(0) }
+    var previewMode by remember { mutableStateOf(false) }
     var msg by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
     var confirmErase by remember { mutableStateOf(false) }
+    var confirmRestore by remember { mutableStateOf(false) }
+    var restoreSlot by remember { mutableIntStateOf(0) }
+    var confirmOverwrite by remember { mutableStateOf(false) }
+    var pendingAction by remember { mutableStateOf<PicSlotAction?>(null) }
+    var pendingSlot by remember { mutableIntStateOf(0) }
     var slotAction by remember { mutableStateOf<PicSlotAction?>(null) }
 
     val slots = vm.picCtrlSlotInfos
@@ -78,69 +84,31 @@ internal fun PicCtrlPage(vm: NikonViewModel, onBack: () -> Unit) {
     }
     BackHandler(onBack = onBack)
 
-    // 导入预设：直接选优化校准文件写进当前槽（不进微调）
-    val presetPicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
-        if (uri == null) return@rememberLauncherForActivityResult
-        val name = displayNameOf(context, uri) ?: "preset.np3"
-        val e = ext(name)
-        if (e !in setOf("np3", "ncp", "np2", "cube", "3dl", "look")) {
-            msg = "只支持 .NP3 / .NCP / .NP2 / .cube / .3dl / .look"
-            return@rememberLauncherForActivityResult
-        }
-        busy = true
-        msg = "正在读取 $name…"
-        val slot = targetSlot
-        scope.launch {
-            val fileOk = withContext(Dispatchers.IO) {
-                runCatching {
-                    val f = java.io.File(DoukPrefs.lutDir(context), name)
-                    context.contentResolver.openInputStream(uri)?.use { input ->
-                        f.outputStream().use { out -> input.copyTo(out) }
-                    } ?: error("读不到文件")
-                }.isSuccess
-            }
-            if (!fileOk) {
-                busy = false
-                msg = "导入失败：这个文件读不出来"
-                return@launch
-            }
-            val pc = withContext(Dispatchers.IO) {
-                val f = java.io.File(DoukPrefs.lutDir(context), name)
-                if (e in setOf("np3", "ncp", "np2")) {
-                    PictureControlCodec.fromNikonFile(
-                        f, PictureControlCodec.asciiName(name.substringBeforeLast('.'))
-                    )
+    // 槽位上真正执行的动作；覆盖已有槽位时先弹确认，避免无声改写。
+    val executeAction: (PicSlotAction, Int) -> Unit = { action, index ->
+        targetSlot = index
+        msg = ""
+        slotAction = null
+        when (action) {
+            PicSlotAction.Tune -> tuneSlot = index
+            PicSlotAction.Erase -> confirmErase = true
+            PicSlotAction.Restore -> {
+                if (PicCtrlBackupStore.hasBackup(context, index)) {
+                    restoreSlot = index
+                    confirmRestore = true
                 } else {
-                    val lib = runCatching { FilterLibrary.load(context) }.getOrNull()
-                    lib?.runtime?.lut("res:$name")?.let { lut ->
-                        PictureControlCodec.fromLut(
-                            lut, PictureControlCodec.asciiName(name.substringBeforeLast('.'))
-                        )
-                    }
+                    msg = "C-$index 没有备份，不能还原"
                 }
-            }
-            if (pc == null) {
-                if (e in setOf("np3", "ncp", "np2")) {
-                    val raw = withContext(Dispatchers.IO) {
-                        runCatching { java.io.File(DoukPrefs.lutDir(context), name).readBytes() }.getOrNull()
-                    }
-                    if (raw != null && raw.size >= 392) {
-                        busy = true
-                        msg = "文件不是 614 配方，按原样写入 C-$slot…"
-                        vm.importRawPictureControl(slot, raw, name) { r -> msg = r; busy = false }
-                        return@launch
-                    }
-                }
-                busy = false
-                msg = "文件已存进资源库，但里面没有可用的曲线（可能是不带曲线的 NCP）"
-                return@launch
-            }
-            msg = "已解析「${pc.name}」，正在写入 C-$slot…"
-            vm.importPictureControl(slot, pc) { r ->
-                msg = r
-                busy = false
             }
         }
+    }
+
+    if (previewMode) {
+        PicCtrlPreviewPage(
+            vm = vm,
+            onBack = { previewMode = false }
+        )
+        return
     }
 
     if (tuneSlot > 0) {
@@ -197,7 +165,23 @@ internal fun PicCtrlPage(vm: NikonViewModel, onBack: () -> Unit) {
                 )
             }
 
-            Spacer(modifier = Modifier.height(16.dp))
+            Spacer(modifier = Modifier.height(20.dp))
+            Text(
+                "预览校准文件",
+                style = DoukType.section,
+                color = DoukColors.textSecondary
+            )
+            Spacer(modifier = Modifier.height(8.dp))
+            PcCard {
+                PcRow(
+                    title = "打开预览与筛选",
+                    subtitle = "导入一张参考图，先看所有滤镜效果，再点图写入槽位",
+                    value = "预览",
+                    enabled = !busy
+                ) { previewMode = true }
+            }
+
+            Spacer(modifier = Modifier.height(24.dp))
             Text(
                 "槽位操作",
                 style = DoukType.section,
@@ -206,18 +190,18 @@ internal fun PicCtrlPage(vm: NikonViewModel, onBack: () -> Unit) {
             Spacer(modifier = Modifier.height(8.dp))
             PcCard {
                 PcRow(
-                    title = "导入预设",
-                    subtitle = "先选 C-1 ~ C-9，再选择文件写入",
-                    value = "选择",
-                    enabled = vm.isConnected && !busy
-                ) { slotAction = PicSlotAction.Preset }
-                PcDivider()
-                PcRow(
                     title = "导入槽位",
-                    subtitle = "先选 C-1 ~ C-9，再微调内置校准或导入文件",
-                    value = "微调",
+                    subtitle = "选 C-1 ~ C-9，从手机文件导入后微调写入",
+                    value = "导入",
                     enabled = vm.isConnected && !busy
                 ) { slotAction = PicSlotAction.Tune }
+                PcDivider()
+                PcRow(
+                    title = "从备份还原",
+                    subtitle = "把上次导入前的槽位内容写回",
+                    value = "还原",
+                    enabled = vm.isConnected && !busy
+                ) { slotAction = PicSlotAction.Restore }
                 PcDivider()
                 PcRow(
                     title = "删除槽位",
@@ -231,24 +215,18 @@ internal fun PicCtrlPage(vm: NikonViewModel, onBack: () -> Unit) {
                 Spacer(modifier = Modifier.height(12.dp))
                 Text(msg, fontSize = 12.sp, lineHeight = 18.sp, color = DoukColors.accent)
             }
-            Spacer(modifier = Modifier.height(8.dp))
-            Text(
-                "曲线写不出色相与色温，黑白与冷暖倾向需要机身白平衡配合",
-                fontSize = 11.sp,
-                color = DoukColors.textTertiary
-            )
             Spacer(modifier = Modifier.height(96.dp))
         }
     }
 
     slotAction?.let { action ->
-        AlertDialog(
+        DoukAlertDialog(
             onDismissRequest = { slotAction = null },
             title = {
                 Text(
                     when (action) {
-                        PicSlotAction.Preset -> "导入预设到哪个槽位？"
                         PicSlotAction.Tune -> "微调并写入哪个槽位？"
+                        PicSlotAction.Restore -> "从备份还原哪个槽位？"
                         PicSlotAction.Erase -> "删除哪个槽位？"
                     }
                 )
@@ -261,14 +239,28 @@ internal fun PicCtrlPage(vm: NikonViewModel, onBack: () -> Unit) {
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .clickable {
-                                    targetSlot = index
-                                    msg = ""
-                                    slotAction = null
-                                    when (action) {
-                                        PicSlotAction.Preset -> presetPicker.launch("*/*")
-                                        PicSlotAction.Tune -> tuneSlot = index
-                                        PicSlotAction.Erase -> confirmErase = true
+                                    val info = slots.firstOrNull { it.index == index }
+                                    if (action != PicSlotAction.Erase && info?.readFailed == true) {
+                                        msg = "C-$index 读取失败，先点「读取」确认槽位内容，避免覆盖"
+                                        slotAction = null
+                                        return@clickable
                                     }
+                                    if (action != PicSlotAction.Erase && info == null) {
+                                        msg = "C-$index 状态未知，先点「读取」同步机身槽位"
+                                        slotAction = null
+                                        return@clickable
+                                    }
+                                    if (action == PicSlotAction.Erase) {
+                                        executeAction(action, index)
+                                        slotAction = null
+                                        return@clickable
+                                    }
+                                    if (action == PicSlotAction.Restore) {
+                                        executeAction(action, index)
+                                        slotAction = null
+                                        return@clickable
+                                    }
+                                    executeAction(action, index)
                                 }
                                 .padding(vertical = 12.dp),
                             verticalAlignment = Alignment.CenterVertically
@@ -283,11 +275,12 @@ internal fun PicCtrlPage(vm: NikonViewModel, onBack: () -> Unit) {
                             Text(
                                 when {
                                     info == null -> "未读取"
+                                    info.readFailed -> "读取失败，禁止写入"
                                     info.empty -> "空槽"
                                     else -> info.name.ifBlank { "未命名" }
                                 },
                                 fontSize = 13.sp,
-                                color = if (info?.empty == false) DoukColors.textPrimary
+                                color = if (info?.empty == false && !info.readFailed) DoukColors.textPrimary
                                 else DoukColors.textTertiary,
                                 modifier = Modifier.weight(1f)
                             )
@@ -310,8 +303,55 @@ internal fun PicCtrlPage(vm: NikonViewModel, onBack: () -> Unit) {
         )
     }
 
+    if (confirmOverwrite) {
+        val existing = slots.firstOrNull { it.index == pendingSlot }
+        DoukAlertDialog(
+            onDismissRequest = { confirmOverwrite = false },
+            title = { Text("覆盖 C-$pendingSlot？") },
+            text = {
+                Text(
+                    "C-$pendingSlot 已有「${existing?.name?.ifBlank { "未命名" } ?: "内容"}」，导入会覆盖它。写前会自动备份，失败会尝试回滚。"
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmOverwrite = false
+                    val action = pendingAction
+                    val slot = pendingSlot
+                    if (action != null) executeAction(action, slot)
+                }) { Text("覆盖并继续", color = DoukColors.danger) }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmOverwrite = false }) {
+                    Text("取消", color = DoukColors.textSecondary)
+                }
+            }
+        )
+    }
+
+    if (confirmRestore) {
+        DoukAlertDialog(
+            onDismissRequest = { confirmRestore = false },
+            title = { Text("从备份还原 C-$restoreSlot？") },
+            text = { Text("会把上次写入前保存的 C-$restoreSlot 内容写回；如果备份原本为空，会清空该槽。") },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmRestore = false
+                    busy = true
+                    msg = "正在还原 C-$restoreSlot…"
+                    vm.rollbackPicCtrlSlot(restoreSlot) { r -> msg = r; busy = false }
+                }) { Text("还原", color = DoukColors.accent) }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmRestore = false }) {
+                    Text("取消", color = DoukColors.textSecondary)
+                }
+            }
+        )
+    }
+
     if (confirmErase) {
-        AlertDialog(
+        DoukAlertDialog(
             onDismissRequest = { confirmErase = false },
             title = { Text("删除 C-$targetSlot？") },
             text = { Text("这个自定义槽会被清空，机身菜单里回到空槽。以后要恢复只能重新导入预设。") },
@@ -332,7 +372,7 @@ internal fun PicCtrlPage(vm: NikonViewModel, onBack: () -> Unit) {
     }
 }
 
-private enum class PicSlotAction { Preset, Tune, Erase }
+private enum class PicSlotAction { Tune, Restore, Erase }
 
 // ===== 公共小部件（微调页也用） =====
 

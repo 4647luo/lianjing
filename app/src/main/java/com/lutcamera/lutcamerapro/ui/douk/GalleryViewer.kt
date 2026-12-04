@@ -16,12 +16,18 @@ import android.net.Uri
 import android.provider.MediaStore
 import com.lutcamera.lutcamerapro.log.DoukHttp
 import okhttp3.Request
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animate
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.Image
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Shadow
+import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
@@ -259,6 +265,10 @@ internal fun PhotoViewerScreen(
     var hdrKey by remember { mutableStateOf<String?>(null) }
     // HdrBitmapView 真正画出新位图的 key；没有它就用缩略图盖着，避免翻页闪黑
     var hdrFrameKey by remember { mutableStateOf<String?>(null) }
+    // 预扫到 HDR 的图：加载期间先不铺 SDR 缩略图，直接等 HDR 上屏，
+    // 避免用户先看到一张 SDR、再突然跳成 HDR。
+    var hdrPending by remember(item.stableKey) { mutableStateOf(item.hdrHint == true) }
+    var allowSdrPreview by remember(item.stableKey) { mutableStateOf(item.hdrHint != true) }
     // 从编辑器返回时才需要把 HDR 数据补回来；初次进入不能和上面的 item 加载同时再解一遍，
     // 否则同一张 4096 图会并发解码两次，打开就是明显的“卡一下”。
     var needHdrReload by remember { mutableStateOf(false) }
@@ -421,7 +431,9 @@ internal fun PhotoViewerScreen(
         // 先把网格里已经解码好的缩略图直接铺上，用户点开就是有画面的；
         // 高清图再在后台替换。以前这里先 hd=null 等 decode，5120 万像素的
         // 原图要几百毫秒，看起来就是「点开先黑一下」。
-        hd = fullCache[item.stableKey] ?: bitmap
+        // 但预扫到 HDR 时不铺 SDR 缩略图：这张图最终要进 HDR 窗口，
+        // 先给 SDR 再切 HDR 就是用户看到的那次突兀跳变。
+        hd = if (allowSdrPreview) (fullCache[item.stableKey] ?: bitmap) else null
         hdKey = item.stableKey
         hdrPair = null
         hdrPq = null
@@ -433,7 +445,16 @@ internal fun PhotoViewerScreen(
             hdrSourceFile()
         } else null
         val isHdr = hdrFile != null &&
-            withContext(Dispatchers.IO) { ImageDecode.probeHdr(hdrFile) }
+            (item.hdrHint == true || withContext(Dispatchers.IO) { ImageDecode.probeHdr(hdrFile) })
+        if (!isHdr) {
+            // 预扫误判（或只是普通图）：把 SDR 缩略图放出来，按原流程走。
+            allowSdrPreview = true
+            hdrPending = false
+            if (hd == null) hd = fullCache[item.stableKey] ?: bitmap
+        } else {
+            allowSdrPreview = false
+            hdrPending = true
+        }
         if (item.origin == "cam" && !item.isVideo && showOriginal) {
             // 「始终显示原图」总开关：每张打开就直接拉全尺寸
             fetchOriginal()
@@ -493,10 +514,14 @@ internal fun PhotoViewerScreen(
             // 连增益图都取不到时才退回普通大图，起码不要留一张缩略图
             if (pair == null && pq == null) {
                 val large = withContext(Dispatchers.IO) { loadLargeBitmap(context, item) }
+                allowSdrPreview = true
+                hdrPending = false
                 if (large != null) {
                     hd = large
                     hdKey = item.stableKey
                 }
+            } else {
+                hdrPending = false
             }
         } else if (hdrFile != null) {
             com.lutcamera.lutcamerapro.log.DoukLog.i(
@@ -583,6 +608,7 @@ internal fun PhotoViewerScreen(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)
     ) {
+        DoukDialogWindowAnimations(com.lutcamera.lutcamerapro.R.style.DoukDialogWindowAnimation)
         // 查看器只留纯黑：照片上下不再透出 App 的浅色界面，系统栏也一起融进去
         val dialogView = LocalView.current
         DisposableEffect(dialogView) {
@@ -624,21 +650,32 @@ internal fun PhotoViewerScreen(
                     w.attributes = attrs
                 }
                 w.setGravity(android.view.Gravity.TOP or android.view.Gravity.START)
-                // 用物理屏尺寸，而不是 MATCH_PARENT：部分 ROM（含 MIUI）会把
+                // 用当前方向的窗口尺寸，而不是 MATCH_PARENT：部分 ROM（含 MIUI）会把
                 // Dialog 的 MATCH_PARENT 按「可用区」再削一次，底边正好差出导航栏那一条，
                 // 于是看图页最下面会透出图库的底部 tab。
                 val fullW: Int
                 val fullH: Int
                 run {
-                    val m = android.util.DisplayMetrics()
-                    w.windowManager?.defaultDisplay?.getRealMetrics(m)
-                    fullW = (m.widthPixels.takeIf { it > 0 } ?: 0)
-                    fullH = (m.heightPixels.takeIf { it > 0 } ?: 0)
+                    val bounds = if (android.os.Build.VERSION.SDK_INT >= 30) {
+                        runCatching { w.windowManager?.currentWindowMetrics?.bounds }.getOrNull()
+                    } else {
+                        null
+                    }
+                    if (bounds != null && bounds.width() > 0 && bounds.height() > 0) {
+                        // 必须用「当前方向」的窗口尺寸。平板横屏时 getRealMetrics 仍会
+                        // 报竖屏的 2880，再 +260 就把内容铺到屏幕外，看图页底部栏整条消失。
+                        fullW = bounds.width()
+                        fullH = bounds.height()
+                    } else {
+                        val m = android.util.DisplayMetrics()
+                        w.windowManager?.defaultDisplay?.getRealMetrics(m)
+                        fullW = (m.widthPixels.takeIf { it > 0 } ?: 0)
+                        fullH = (m.heightPixels.takeIf { it > 0 } ?: 0)
+                    }
                 }
-                // MIUI 会在 setLayout 之后再把可用高度按「底部手势区」削掉一截（3200 的屏只留给
-                // 内容 2955），底部操作条于是永远差 65dp 贴不到底。这里主动多要 260px：
-                // 削完之后内容正好铺到物理屏底，多出来的部分落在屏幕外、被显示裁掉。
-                val wantH = if (fullH > 0) fullH + 260 else android.view.ViewGroup.LayoutParams.MATCH_PARENT
+                // 不再额外加高度：Dialog 本身会被系统按 appBounds 削，宁可整条栏
+                // 落在可见区里，也不能为了贴物理底边把它推出屏幕。
+                val wantH = if (fullH > 0) fullH else android.view.ViewGroup.LayoutParams.MATCH_PARENT
                 w.setLayout(
                     if (fullW > 0) fullW else android.view.ViewGroup.LayoutParams.MATCH_PARENT,
                     wantH
@@ -705,7 +742,14 @@ internal fun PhotoViewerScreen(
                     val dm = context.getSystemService(android.hardware.display.DisplayManager::class.java)
                         ?.getDisplay(android.view.Display.DEFAULT_DISPLAY)
                     dm?.getRealMetrics(m)
-                    val realH = m.heightPixels
+                    val realH = if (android.os.Build.VERSION.SDK_INT >= 30) {
+                        runCatching {
+                            context.getSystemService(android.view.WindowManager::class.java)
+                                ?.currentWindowMetrics?.bounds?.height()
+                        }.getOrNull()?.takeIf { it > 0 } ?: m.heightPixels
+                    } else {
+                        m.heightPixels
+                    }
                     if (realH > 0 && sz.height > 0) {
                         val g = (realH - sz.height).coerceIn(0, realH / 6)
                         if (g != viewerGapPx) {
@@ -899,7 +943,7 @@ internal fun PhotoViewerScreen(
                         .hazeSource(viewerHaze),
                     contentAlignment = Alignment.Center
                 ) {
-                val shown = fullCache[item.stableKey]
+                val shown = if (!allowSdrPreview) null else fullCache[item.stableKey]
                     ?: if (hdKey == item.stableKey) (hd ?: bitmap) else bitmap
                 val prevShown = prevItem?.let { fullCache[it.stableKey] } ?: prevBitmap
                 val nextShown = nextItem?.let { fullCache[it.stableKey] } ?: nextBitmap
@@ -913,13 +957,15 @@ internal fun PhotoViewerScreen(
                     ?: LocalView.current.hdrTargetWindow()
                 // 系统只有在 HDR 窗口里才会把 Gainmap 和底图合成；不设这个模式，
                 // 标准 ImageView 也只会画出 SDR 底图，看起来就是“HDR 没了”。
-                androidx.compose.runtime.LaunchedEffect(hasHdr, item.stableKey, liveOpen) {
+                androidx.compose.runtime.LaunchedEffect(hasHdr, hdrPending, item.stableKey, liveOpen) {
                     if (Build.VERSION.SDK_INT >= 34) {
                         // Live 片段是 SDR 视频，而静帧是 Gainmap HDR 图。窗口停在 HDR 模式时，
                         // 这层 SDR 视频会被当成 HDR 内容做一次色调映射，长按瞬间整屏明显变暗。
                         // 播放期间切回 SDR，视频和底下的 SDR 静帧就落在同一条亮度基线上。
+                        // hdrPending 时提前进 HDR 窗口：等数据到了再切，系统会再重排一次画面，
+                        // 那一帧就是用户说的“突然从 SDR 跳到 HDR”。
                         hdrDialogWindow?.colorMode =
-                            if (hasHdr && !liveOpen) ActivityInfo.COLOR_MODE_HDR
+                            if ((hasHdr || hdrPending) && !liveOpen) ActivityInfo.COLOR_MODE_HDR
                             else ActivityInfo.COLOR_MODE_DEFAULT
                     }
                 }
@@ -1039,7 +1085,7 @@ internal fun PhotoViewerScreen(
                         }
                     }
                     }
-                } else if (!item.isVideo && !hasHdr) {
+                } else if (!item.isVideo && !hasHdr && !hdrPending) {
                     // 只有「没有 HDR 层、也没有缩略图」才是真的没图。
                     // HDR 图静止时画面由 SurfaceView 出，这里再画一句兜底文字会盖在照片上。
                     Text("原图未加载", fontSize = 13.sp, color = Color.White.copy(alpha = 0.7f))
@@ -1317,20 +1363,20 @@ internal fun PhotoViewerScreen(
             // 在窗口里怎么摆，最低也只能到 2955，下面还差 245px。
             // 唯一能画到窗口外的途径是再开一层窗口：这里用 Popup（clippingEnabled=false），
             // 以整个页面为锚点向下偏移 viewerGapPx，条子就落回物理屏底。
-            if (!uiHidden) {
-                androidx.compose.ui.window.Popup(
-                    alignment = Alignment.BottomCenter,
-                    offset = IntOffset(0, viewerGapPx),
-                    properties = androidx.compose.ui.window.PopupProperties(
-                        focusable = false,
-                        clippingEnabled = false
-                    )
-                ) {
+            // 点一下图片只收起顶部标题，底部操作条常驻。
+            // 之前单点会把整条 Douk 栏一起藏掉，用户以为栏“不见了”。
+            if (!EditorChrome.open) {
+                // 直接画在 Dialog 内。之前为了贴物理屏底，把整条栏塞进 Popup 并向下偏移
+                // viewerGapPx；但平板横屏时 realH 会报成竖屏的 2880，而内容只有 1800，
+                // 偏移被算成 480px，整条栏被推出屏幕 —— 图库点开照片后就“看不到 Douk 栏”。
+                // 这里改为 Dialog 内底对齐，宁可少贴几像素底边，也保证一定可见。
                 Column(
                     modifier = Modifier
-                        .width((androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp).dp)
+                        .align(Alignment.BottomCenter)
+                        .fillMaxWidth()
+                        .navigationBarsPadding()
                         .padding(horizontal = 12.dp)
-                        .padding(top = 8.dp, bottom = 22.dp),
+                        .padding(top = 8.dp, bottom = 10.dp),
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
                     // 进度卡贴在操作条上方，圆角、半透明，和看图页的悬浮条同一套材质
@@ -1339,10 +1385,11 @@ internal fun PhotoViewerScreen(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .padding(bottom = 8.dp)
-                                .doukCardSurface(
+                                .doukViewerGlass(
                                     shape = RoundedCornerShape(18.dp),
                                     haze = viewerHaze,
-                                    fillAlpha = 0.86f
+                                    fillAlpha = 0.30f,
+                                    dark = true
                                 )
                                 .padding(horizontal = 10.dp, vertical = 6.dp),
                             verticalAlignment = Alignment.CenterVertically
@@ -1359,14 +1406,14 @@ internal fun PhotoViewerScreen(
                                     if (inlineVideoPlaying) Icons.Rounded.Pause
                                     else Icons.Rounded.PlayArrow,
                                     contentDescription = if (inlineVideoPlaying) "暂停" else "播放",
-                                    tint = DoukColors.textPrimary,
+                                    tint = Color.White,
                                     modifier = Modifier.size(22.dp)
                                 )
                             }
                             Text(
                                 videoTimeText(inlineVideoPosition),
                                 fontSize = 11.sp,
-                                color = DoukColors.textSecondary
+                                color = Color.White.copy(alpha = 0.78f)
                             )
                             Slider(
                                 value = if (inlineVideoDuration > 0) {
@@ -1380,24 +1427,25 @@ internal fun PhotoViewerScreen(
                                 },
                                 modifier = Modifier.weight(1f),
                                 colors = SliderDefaults.colors(
-                                    thumbColor = DoukColors.textPrimary,
+                                    thumbColor = Color.White,
                                     activeTrackColor = DoukColors.accent,
-                                    inactiveTrackColor = DoukColors.textPrimary.copy(alpha = 0.16f)
+                                    inactiveTrackColor = Color.White.copy(alpha = 0.20f)
                                 )
                             )
                             Text(
                                 videoTimeText(inlineVideoDuration),
                                 fontSize = 11.sp,
-                                color = DoukColors.textSecondary
+                                color = Color.White.copy(alpha = 0.78f)
                             )
                         }
                     }
                     Row(
                         modifier = Modifier
-                            .doukCardSurface(
+                            .doukViewerGlass(
                                 shape = RoundedCornerShape(percent = 50),
                                 haze = viewerHaze,
-                                fillAlpha = 0.80f
+                                fillAlpha = 0.30f,
+                                dark = true
                             )
                             .padding(horizontal = 7.dp, vertical = 7.dp),
                         horizontalArrangement = Arrangement.spacedBy(3.dp),
@@ -1406,7 +1454,7 @@ internal fun PhotoViewerScreen(
                         PillAction(
                             icon = if (favorite) Icons.Rounded.Star else Icons.Rounded.StarBorder,
                             label = if (favorite) "已收藏" else "收藏",
-                            tint = if (favorite) DoukColors.accent else Color(0xFF4A4A4A),
+                            tint = if (favorite) DoukColors.accent else Color.White,
                             onClick = {
                                 favorite = GalleryFavorites.toggle(context, item.stableKey)
                                 message = if (favorite) "已加入收藏" else "已取消收藏"
@@ -1444,7 +1492,6 @@ internal fun PhotoViewerScreen(
                         )
                     }
                 }
-                }
             }
 
             // 提示条独立浮在操作条上方，避免和 pill 抢同一块布局打架
@@ -1463,53 +1510,72 @@ internal fun PhotoViewerScreen(
                 )
             }
 
-            if (more) {
-                // 参考图那样：窄卡贴在「更多」按钮右上方，不是一个居中的大长条；
-                // 底下铺一层透明点击层，点空白就收起来
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .clickable(
-                            interactionSource = remember { MutableInteractionSource() },
-                            indication = null
-                        ) {
-                            lastDismissAt = System.currentTimeMillis()
-                            more = false
-                        }
-                )
-                MoreMenuCard(
-                    sendLabel = if (item.fromUsb) "保存" else "发送",
-                    canRename = item.origin == "app",
-                    modifier = Modifier
-                        .align(Alignment.BottomEnd)
-                        .navigationBarsPadding()
-                        .padding(end = 20.dp, bottom = 104.dp)
-                        .width(204.dp),
-                    onSend = {
-                        more = false
-                        if (item.fromUsb) {
-                            if (!saving) {
-                                saving = true
-                                state.saveUsbPhoto(context, item.key, item.fileName) {
-                                    message = it
-                                    saving = false
-                                }
+            AnimatedVisibility(
+                visible = more,
+                modifier = Modifier.fillMaxSize(),
+                enter = fadeIn(tween(durationMillis = 130)) +
+                    scaleIn(
+                        animationSpec = tween(durationMillis = 190),
+                        initialScale = 0.94f,
+                        transformOrigin = TransformOrigin(1f, 1f)
+                    ),
+                exit = fadeOut(tween(durationMillis = 130)) +
+                    scaleOut(
+                        animationSpec = tween(durationMillis = 150),
+                        targetScale = 0.94f,
+                        transformOrigin = TransformOrigin(1f, 1f)
+                    )
+            ) {
+                Box(modifier = Modifier.fillMaxSize()) {
+                    // 参考图那样：窄卡贴在「更多」按钮右上方，不是一个居中的大长条；
+                    // 底下铺一层透明点击层，点空白就收起来
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .clickable(
+                                enabled = more,
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null
+                            ) {
+                                lastDismissAt = System.currentTimeMillis()
+                                more = false
                             }
-                        } else {
-                            share()
-                        }
-                    },
-                    onAddTo = { more = false; addTo = true },
-                    onRename = { more = false; renaming = true },
-                    onShowOriginal = if (item.origin == "cam" && !item.isVideo && !originalLoaded) {
-                        {
+                    )
+                    MoreMenuCard(
+                        sendLabel = if (item.fromUsb) "保存" else "发送",
+                        canRename = item.origin == "app",
+                        haze = viewerHaze,
+                        modifier = Modifier
+                            .align(Alignment.BottomEnd)
+                            .navigationBarsPadding()
+                            .padding(end = 20.dp, bottom = 104.dp)
+                            .width(204.dp),
+                        onSend = {
                             more = false
-                            wantOriginal = true
-                            scope.launch { fetchOriginal() }
-                        }
-                    } else null,
-                    onDismiss = { more = false }
-                )
+                            if (item.fromUsb) {
+                                if (!saving) {
+                                    saving = true
+                                    state.saveUsbPhoto(context, item.key, item.fileName) {
+                                        message = it
+                                        saving = false
+                                    }
+                                }
+                            } else {
+                                share()
+                            }
+                        },
+                        onAddTo = { more = false; addTo = true },
+                        onRename = { more = false; renaming = true },
+                        onShowOriginal = if (item.origin == "cam" && !item.isVideo && !originalLoaded) {
+                            {
+                                more = false
+                                wantOriginal = true
+                                scope.launch { fetchOriginal() }
+                            }
+                        } else null,
+                        onDismiss = { more = false }
+                    )
+                }
             }
 
             if (confirmDelete) {
@@ -1576,6 +1642,7 @@ internal fun PhotoViewerScreen(
             onDismissRequest = { videoOpen = false },
             properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)
         ) {
+            DoukDialogWindowAnimations(com.lutcamera.lutcamerapro.R.style.DoukDialogWindowAnimation)
             VideoLutScreen(
                 item = item,
                 startInLutMode = videoLutMode,
@@ -1628,7 +1695,7 @@ internal fun PhotoViewerScreen(
 private fun PillAction(
     icon: ImageVector,
     label: String,
-    tint: Color = Color(0xFF4A4A4A),
+    tint: Color = Color.White,
     onClick: () -> Unit
 ) {
     Column(
@@ -1651,6 +1718,7 @@ private fun PillAction(
 private fun MoreMenuCard(
     sendLabel: String?,
     canRename: Boolean,
+    haze: dev.chrisbanes.haze.HazeState,
     modifier: Modifier = Modifier,
     onSend: () -> Unit,
     onAddTo: () -> Unit,
@@ -1660,7 +1728,7 @@ private fun MoreMenuCard(
 ) {
     Column(
         modifier = modifier
-            .doukCardSurface(RoundedCornerShape(24.dp))
+            .doukViewerGlass(RoundedCornerShape(24.dp), haze, fillAlpha = 0.36f, dark = true)
             .padding(vertical = 8.dp)
     ) {
         if (sendLabel != null) {
@@ -1680,7 +1748,7 @@ private fun MoreMenuCard(
                     .fillMaxWidth()
                     .padding(horizontal = 14.dp)
                     .height(1.dp)
-                    .background(Color(0xFFEDEDED))
+                    .background(Color.White.copy(alpha = 0.16f))
             )
             MenuRow(Icons.Rounded.DriveFileRenameOutline, "重命名", onRename)
         }
@@ -1696,9 +1764,9 @@ private fun MenuRow(icon: ImageVector, label: String, onClick: () -> Unit) {
             .padding(horizontal = 18.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        Icon(icon, contentDescription = label, tint = Color(0xFF333333), modifier = Modifier.size(20.dp))
+        Icon(icon, contentDescription = label, tint = Color.White, modifier = Modifier.size(20.dp))
         Spacer(modifier = Modifier.width(14.dp))
-        Text(label, fontSize = 15.sp, color = Color(0xFF222222))
+        Text(label, fontSize = 15.sp, color = Color.White)
     }
 }
 
@@ -1777,11 +1845,11 @@ private fun AddToSheet(
     fun allowed(name: String): Boolean {
         if (!isCamera || item.isVideo) return true
         val ext = name.substringAfterLast('.', "").lowercase()
-        return when (DoukPrefs.saveFormat) {
-            "JPG" -> ext in setOf("jpg", "jpeg", "heic", "heif")
+        // JPG/HEIF + RAW 就是机身能出的全部格式，所以「全部」不再单独存在。
+        return when (DoukPrefs.normalizedSaveFormat) {
+            "JPG/HEIF" -> ext in setOf("jpg", "jpeg", "heic", "heif", "hif")
             "RAW" -> ext in setOf("nef", "nrw", "dng")
-            "JPG + RAW" -> ext in setOf("jpg", "jpeg", "heic", "heif", "nef", "nrw", "dng")
-            else -> true
+            else -> ext in setOf("jpg", "jpeg", "heic", "heif", "hif", "nef", "nrw", "dng")
         }
     }
 
@@ -1796,7 +1864,7 @@ private fun AddToSheet(
                 busy = false
                 onResult(
                     if (files.isEmpty()) "没能读取到原图，请重试"
-                    else "按「从相机下载的格式」（${DoukPrefs.saveFormat}）没有可保存的文件"
+                    else "按「从相机下载的格式」（${DoukPrefs.normalizedSaveFormat}）没有可保存的文件"
                 )
                 return@launch
             }
@@ -1930,7 +1998,7 @@ private fun AddToSheet(
             Spacer(modifier = Modifier.height(4.dp))
             Text(
                 when {
-                    isCamera -> "按「从相机下载的格式」（${DoukPrefs.saveFormat}）只保存选中的文件，RAW+JPG 会按设置挑。"
+                    isCamera -> "按「从相机下载的格式」（${DoukPrefs.normalizedSaveFormat}）只保存选中的文件，RAW+JPG 会按设置挑。"
                     item.origin == "phone" -> "手机里的照片可以复制一份进应用，也可以移动进应用，不再重复保存。"
                     else -> "应用里的照片可以另存到手机相册，或整理进应用相册；移动不重复占空间。"
                 },
@@ -2044,6 +2112,7 @@ private fun DetailPage(item: GalleryItem, onDismiss: () -> Unit) {
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)
     ) {
+        DoukDialogWindowAnimations(com.lutcamera.lutcamerapro.R.style.DoukDialogWindowAnimation)
         // 详情页是白底独立 Dialog；Dialog 在部分 ROM 上盖不住状态栏，
         // 这里同时把 Activity decor 和根布局顶层 chrome 刷成白色，上下不再露出黑边。
         DisposableEffect(Unit) {
@@ -2452,7 +2521,7 @@ private fun RenameDialog(
     val ext = current.substringAfterLast('.', "")
     var base by remember { mutableStateOf(current.substringBeforeLast('.')) }
 
-    AlertDialog(
+    DoukAlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("重命名", fontSize = 16.sp, fontWeight = FontWeight.SemiBold) },
         text = {

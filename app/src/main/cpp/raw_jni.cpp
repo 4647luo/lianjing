@@ -126,6 +126,100 @@ inline uint8_t clampByte(float value) {
 }
 
 /**
+ * 把 LibRaw 的 16bit 线性 RGB 缓冲写进 Android Bitmap。
+ *
+ * 这是“真 RAW 线性”路径：dcraw_process 只做去马赛克、白平衡和相机色彩矩阵，
+ * gamma 设成 1.0/1.0，输出仍是线性光。这里再按 sRGB 传递函数编码成 8bit，
+ * 避免像原来那样让 LibRaw 默认曲线先把高光压掉、后续滤镜只能对着已经压缩的像素调。
+ */
+inline float srgbEncode(float x) {
+    if (x <= 0.0f) return 0.0f;
+    if (x <= 0.0031308f) return 12.92f * x;
+    return 1.055f * std::pow(x, 1.0f / 2.4f) - 0.055f;
+}
+
+inline uint16_t readU16(const uint8_t* p) {
+    // LibRaw 的 ushort 缓冲按本机字节序（ARM 小端）。
+    return static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8);
+}
+
+bool fillBitmapLinear16(JNIEnv* env, jobject bitmap,
+                        const uint8_t* src, int srcWidth, int srcHeight, int channels,
+                        int targetWidth, int targetHeight) {
+    AndroidBitmapInfo info{};
+    if (AndroidBitmap_getInfo(env, bitmap, &info) != ANDROID_BITMAP_RESULT_SUCCESS) {
+        LOGE("AndroidBitmap_getInfo failed (linear)");
+        return false;
+    }
+    if (info.format != ANDROID_BITMAP_FORMAT_RGBA_8888 ||
+        info.width != static_cast<uint32_t>(targetWidth) ||
+        info.height != static_cast<uint32_t>(targetHeight)) {
+        LOGE("bitmap mismatch (linear): %ux%u fmt=%u vs %dx%d",
+             info.width, info.height, info.format, targetWidth, targetHeight);
+        return false;
+    }
+
+    void* pixels = nullptr;
+    if (AndroidBitmap_lockPixels(env, bitmap, &pixels) != ANDROID_BITMAP_RESULT_SUCCESS ||
+        pixels == nullptr) {
+        LOGE("AndroidBitmap_lockPixels failed (linear)");
+        return false;
+    }
+
+    const int srcStride = srcWidth * channels * 2;  // bytes per row
+    const float scaleX = static_cast<float>(srcWidth) / static_cast<float>(targetWidth);
+    const float scaleY = static_cast<float>(srcHeight) / static_cast<float>(targetHeight);
+
+    for (int y = 0; y < targetHeight; ++y) {
+        uint8_t* dstRow = static_cast<uint8_t*>(pixels) +
+                          static_cast<size_t>(y) * info.stride;
+        int sy = static_cast<int>(std::floor((y + 0.5f) * scaleY - 0.5f));
+        sy = std::max(0, std::min(srcHeight - 1, sy));
+        const int sy0 = sy;
+        const int sy1 = std::min(srcHeight - 1, sy0 + 1);
+        const float fy = std::max(0.0f, std::min(1.0f,
+                (y + 0.5f) * scaleY - 0.5f - static_cast<float>(sy0)));
+
+        for (int x = 0; x < targetWidth; ++x) {
+            int sx = static_cast<int>(std::floor((x + 0.5f) * scaleX - 0.5f));
+            sx = std::max(0, std::min(srcWidth - 1, sx));
+            const int sx0 = sx;
+            const int sx1 = std::min(srcWidth - 1, sx0 + 1);
+            const float fx = std::max(0.0f, std::min(1.0f,
+                    (x + 0.5f) * scaleX - 0.5f - static_cast<float>(sx0)));
+
+            const uint8_t* p00 = src + static_cast<size_t>(sy0) * srcStride +
+                                 static_cast<size_t>(sx0) * channels * 2;
+            const uint8_t* p01 = src + static_cast<size_t>(sy0) * srcStride +
+                                 static_cast<size_t>(sx1) * channels * 2;
+            const uint8_t* p10 = src + static_cast<size_t>(sy1) * srcStride +
+                                 static_cast<size_t>(sx0) * channels * 2;
+            const uint8_t* p11 = src + static_cast<size_t>(sy1) * srcStride +
+                                 static_cast<size_t>(sx1) * channels * 2;
+
+            float r = (readU16(p00) * (1 - fx) + readU16(p01 + 0) * fx) * (1 - fy) +
+                      (readU16(p10) * (1 - fx) + readU16(p11 + 0) * fx) * fy;
+            float g = (readU16(p00 + 2) * (1 - fx) + readU16(p01 + 2) * fx) * (1 - fy) +
+                      (readU16(p10 + 2) * (1 - fx) + readU16(p11 + 2) * fx) * fy;
+            float b = (readU16(p00 + 4) * (1 - fx) + readU16(p01 + 4) * fx) * (1 - fy) +
+                      (readU16(p10 + 4) * (1 - fx) + readU16(p11 + 4) * fx) * fy;
+
+            // 65535 = 线性 1.0；直接编码 sRGB，不做额外自动曝光，保持和相机亮度一致。
+            const float rr = srgbEncode(r / 65535.0f);
+            const float gg = srgbEncode(g / 65535.0f);
+            const float bb = srgbEncode(b / 65535.0f);
+            writeRgba(dstRow + static_cast<size_t>(x) * 4,
+                      clampByte(rr * 255.0f),
+                      clampByte(gg * 255.0f),
+                      clampByte(bb * 255.0f));
+        }
+    }
+
+    AndroidBitmap_unlockPixels(env, bitmap);
+    return true;
+}
+
+/**
  * 把 LibRaw 的 8bit RGB 缓冲写进 Android Bitmap。
  *
  * 不能假设 Bitmap 的 stride 等于 width * 4：Android 会按设备做行对齐。
@@ -277,16 +371,20 @@ Java_com_lutcamera_lutcamerapro_ui_douk_RawDecode_nativeDecode(JNIEnv* env, jobj
              raw.imgdata.idata.make, raw.imgdata.idata.model,
              raw.imgdata.sizes.raw_width, raw.imgdata.sizes.raw_height);
 
-        // 输出 8bit sRGB，和 App 原有 Bitmap/滤镜链路一致。
-        raw.imgdata.params.output_bps = 8;
-        raw.imgdata.params.output_color = 1;        // sRGB
+        // 输出 16bit 线性光，后续由 fillBitmapLinear16 施加 sRGB 编码。
+        // 不再让 LibRaw 的默认 gamma 先压高光，否则“真 RAW”与内嵌 JPG 没有区别。
+        raw.imgdata.params.output_bps = 16;
+        raw.imgdata.params.output_color = 1;        // sRGB 原色
+        raw.imgdata.params.gamm[0] = 1.0;         // 线性
+        raw.imgdata.params.gamm[1] = 1.0;
         raw.imgdata.params.user_qual = 3;           // AHD
         raw.imgdata.params.use_camera_wb = 1;       // 优先相机白平衡
         raw.imgdata.params.use_auto_wb = 0;
         raw.imgdata.params.use_camera_matrix = 3;   // 始终使用相机色彩矩阵
         raw.imgdata.params.highlight = 2;           // blend 高光
+        // 线性缓冲本身很暗，必须做一次自动亮度归一，否则编辑页会明显发灰发暗。
+        // 这里只做整体增益，输出仍是线性光，随后的曲线/LUT 不会被压缩。
         raw.imgdata.params.no_auto_bright = 0;
-        raw.imgdata.params.auto_bright_thr = 0.01f;
         raw.imgdata.params.fbdd_noiserd = 1;
 
         const int rawLong = std::max(raw.imgdata.sizes.width, raw.imgdata.sizes.height);
@@ -317,7 +415,7 @@ Java_com_lutcamera_lutcamerapro_ui_douk_RawDecode_nativeDecode(JNIEnv* env, jobj
                  image == nullptr ? "null image" : "error");
             return nullptr;
         }
-        if (image->type != LIBRAW_IMAGE_BITMAP || image->bits != 8 ||
+        if (image->type != LIBRAW_IMAGE_BITMAP || image->bits != 16 ||
             (image->colors != 3 && image->colors != 4)) {
             LOGE("unsupported decoded image type=%u bits=%u colors=%u",
                  image->type, image->bits, image->colors);
@@ -344,8 +442,8 @@ Java_com_lutcamera_lutcamerapro_ui_douk_RawDecode_nativeDecode(JNIEnv* env, jobj
             LOGE("createArgbBitmap failed: %dx%d", targetWidth, targetHeight);
             return nullptr;
         }
-        if (!fillBitmap(env, bitmap, image->data, srcWidth, srcHeight, image->colors,
-                        targetWidth, targetHeight)) {
+        if (!fillBitmapLinear16(env, bitmap, image->data, srcWidth, srcHeight, image->colors,
+                                targetWidth, targetHeight)) {
             env->DeleteLocalRef(bitmap);
             return nullptr;
         }

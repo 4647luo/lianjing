@@ -82,7 +82,24 @@ object GitHubUpdateChecker {
         }
     }
 
+    /**
+     * 国内直连 github.com / api.github.com 经常握手就卡住，
+     * 这里按「直连 → 镜像反代」的顺序试，任意一个通了就用它的结果。
+     * 镜像只做透明转发，返回的 JSON 与直连一致。
+     */
     private fun request(url: String): String? {
+        var lastError: Throwable? = null
+        for (candidate in mirrorCandidates(url)) {
+            try {
+                return requestOnce(candidate)
+            } catch (t: Throwable) {
+                lastError = t
+            }
+        }
+        throw lastError ?: IllegalStateException("GitHub 连接失败")
+    }
+
+    private fun requestOnce(url: String): String? {
         val conn = URL(url).openConnection() as HttpURLConnection
         return try {
             conn.connectTimeout = 8000
@@ -99,6 +116,16 @@ object GitHubUpdateChecker {
             conn.disconnect()
         }
     }
+
+    /** 直连排第一，后面是常用的 GitHub 反代；顺序按可用性排，失败就换下一个。 */
+    val MIRRORS = listOf(
+        "https://gh-proxy.com/",
+        "https://ghfast.top/",
+        "https://ghproxy.net/"
+    )
+
+    fun mirrorCandidates(url: String): List<String> =
+        listOf(url) + MIRRORS.map { it + url }
 
     /** 0.0.1 / v0.0.1 / 0.0.1-beta 都按数字段比较，避免字符串排序误判。 */
     fun isVersionNewer(remote: String, current: String): Boolean {

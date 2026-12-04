@@ -55,6 +55,8 @@ internal object GpuEditPipeline {
         val hslLightK: Float = 0f,
         /** 0..1，小于阈值视为关闭 */
         val denoise: Float = 0f,
+    /** AI 降噪（保边双边）强度 0..1；只在 >0 时多跑一遍 pass */
+    val aiDenoise: Float = 0f,
         val sharpen: Float = 0f,
         val clarity: Float = 0f,
         /** 0..1 */
@@ -199,6 +201,38 @@ void main() {
         }
     }
     vec3 avg = sum / 9.0;
+    fragColor = vec4(mix(c.rgb, avg, uMix), c.a);
+}
+"""
+
+    /** 5×5 保边（双边）降噪：按颜色差加权，平坦区磨平、边缘留住 */
+    private const val FRAG_AIDN = """
+#version 300 es
+precision highp float;
+uniform sampler2D uSrc;
+uniform vec2 uTexel;
+uniform float uMix;
+uniform float uSigma;
+in vec2 vUv;
+out vec4 fragColor;
+void main() {
+    vec4 c = texture(uSrc, vUv);
+    vec3 sum = vec3(0.0);
+    float wsum = 0.0;
+    float inv2s2 = 1.0 / max(2.0 * uSigma * uSigma, 1e-5);
+    for (int dy = -2; dy <= 2; dy++) {
+        for (int dx = -2; dx <= 2; dx++) {
+            float dist2 = float(dx * dx + dy * dy);
+            float spatial = exp(-dist2 / 4.5);
+            vec3 s = texture(uSrc, vUv + vec2(float(dx), float(dy)) * uTexel).rgb;
+            vec3 d = s - c.rgb;
+            float range = exp(-dot(d, d) / 3.0 * inv2s2);
+            float w = spatial * range;
+            sum += s * w;
+            wsum += w;
+        }
+    }
+    vec3 avg = sum / max(wsum, 1e-5);
     fragColor = vec4(mix(c.rgb, avg, uMix), c.a);
 }
 """
@@ -532,6 +566,17 @@ void main() {
                 if (programs[1] == 0) return null
                 drawSimple(programs[1], readTex, otherFbo(readTex, textures, fbos), w, h) {
                     GLES30.glUniform1f(loc(programs[1], "uMix"), p.denoise.coerceIn(0f, 1f) * 0.6f)
+                }
+                readTex = swapped(readTex, textures)
+            }
+            if (p.aiDenoise > 0.005f) {
+                if (programs[3] == 0) programs[3] = buildProgram(FRAG_AIDN)
+                if (programs[3] == 0) return null
+                drawSimple(programs[3], readTex, otherFbo(readTex, textures, fbos), w, h) {
+                    val k = p.aiDenoise.coerceIn(0f, 1f)
+                    GLES30.glUniform1f(loc(programs[3], "uMix"), k * 0.92f)
+                    // sigma 随强度放大：弱档只磨噪点，强档才连纹理一起抹平
+                    GLES30.glUniform1f(loc(programs[3], "uSigma"), 0.02f + k * 0.10f)
                 }
                 readTex = swapped(readTex, textures)
             }

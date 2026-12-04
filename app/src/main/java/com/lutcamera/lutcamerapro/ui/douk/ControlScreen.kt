@@ -2,10 +2,23 @@ package com.lutcamera.lutcamerapro.ui.douk
 
 import android.app.Activity
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.MutableTransitionState
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -19,6 +32,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import android.graphics.Bitmap
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -37,7 +51,10 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Fullscreen
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.MoreVert
+import androidx.compose.material.icons.rounded.MyLocation
 import androidx.compose.material.icons.rounded.PhotoLibrary
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Timer
 import androidx.compose.material.icons.rounded.Videocam
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
@@ -70,6 +87,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
@@ -86,8 +104,6 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
-import androidx.compose.ui.window.Popup
-import androidx.compose.ui.window.PopupProperties
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
@@ -105,6 +121,7 @@ fun ControlScreen(
     /** 释放模式 → 左侧同时展开的连拍张数卡片（二级卡片，只在本机真的支持 0x5018 时出现） */
     var burstEditing by remember { mutableStateOf<ParamEdit?>(null) }
     var showInterval by remember { mutableStateOf(false) }
+    var showMore by remember { mutableStateOf(false) }
     // 拍摄后快速预览：相机拍完、应用把成片存进相册后，直接铺一张全屏看刚拍的那张
     var quickPreview by remember { mutableStateOf<Bitmap?>(null) }
     var quickPreviewName by remember { mutableStateOf("") }
@@ -170,140 +187,32 @@ fun ControlScreen(
                 )
             }
             ModeSwitch(selected = state.effectiveMode, onSelect = { state.selectMode(it) })
-            // 拍摄/视频旁边的「更多」：就在图标下面展开，不弹整屏对话框
-            Box {
-                var showMore by remember { mutableStateOf(false) }
-                // 视觉圆钮缩到 24dp，但保留 32dp 点击区；IconButton 自带的最小触摸
-                // 尺寸会把视觉圆撑大，所以这里用 Box + clickable 精确控制。
+            // 拍摄/视频旁边的「更多」：菜单挂主窗口浮层，才能用 Backdrop 做折射玻璃
+            Box(
+                modifier = Modifier
+                    .padding(start = 4.dp)
+                    .size(32.dp)
+                    .clickable {
+                        editing = null
+                        burstEditing = null
+                        showInterval = false
+                        showMore = true
+                    },
+                contentAlignment = Alignment.Center
+            ) {
                 Box(
                     modifier = Modifier
-                        .padding(start = 4.dp)
-                        .size(32.dp)
-                        .clickable { showMore = true },
+                        .size(24.dp)
+                        .clip(CircleShape)
+                        .doukCardSurface(CircleShape, fillAlpha = 0.52f)
+                        .border(0.7.dp, DoukColors.outline.copy(alpha = 0.34f), CircleShape),
                     contentAlignment = Alignment.Center
                 ) {
-                    Box(
-                        modifier = Modifier
-                            .size(24.dp)
-                            .clip(CircleShape)
-                            .background(DoukColors.surface.copy(alpha = 0.8f))
-                            .border(0.7.dp, DoukColors.outline.copy(alpha = 0.50f), CircleShape),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(
-                            Icons.Rounded.MoreVert,
-                            contentDescription = "更多",
-                            tint = DoukColors.textPrimary,
-                            modifier = Modifier.size(13.dp)
-                        )
-                    }
-                }
-                DropdownMenu(
-                    expanded = showMore,
-                    onDismissRequest = { showMore = false },
-                    shape = DoukShapes.card,
-                    containerColor = Color.Transparent,
-                    tonalElevation = 0.dp,
-                    shadowElevation = 0.dp,
-                    modifier = Modifier
-                        .width(268.dp)
-                        .clip(DoukShapes.card)
-                        .doukCardSurface(DoukShapes.card)
-                ) {
-                    // 应用接管相机：开关式，关掉就把控制权还给机身
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = DoukSpace.md, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text("应用接管相机", style = DoukType.body, color = DoukColors.textPrimary)
-                            Text(
-                                "关掉之后机身按键恢复正常",
-                                style = DoukType.label,
-                                color = DoukColors.textTertiary
-                            )
-                        }
-                        Switch(
-                            checked = state.hostControlTaken,
-                            onCheckedChange = { state.setHostControl(it) },
-                            colors = SwitchDefaults.colors(checkedTrackColor = DoukColors.accent)
-                        )
-                    }
-                    HorizontalDivider(color = DoukColors.divider)
-                    DropdownMenuItem(
-                        text = {
-                            Column {
-                                Text("刷新相机参数", style = DoukType.body, color = DoukColors.textPrimary)
-                                Text(
-                                    "重新读取机身当前值；参数被机身拨盘改过时也能对齐",
-                                    style = DoukType.label,
-                                    color = DoukColors.textTertiary
-                                )
-                            }
-                        },
-                        onClick = {
-                            showMore = false
-                            state.vm.refreshCameraParams()
-                        }
-                    )
-                    DropdownMenuItem(
-                        text = {
-                            Column {
-                                Text("立即推送 GPS 数据", style = DoukType.body, color = DoukColors.textPrimary)
-                                Text(
-                                    when {
-                                        !state.isConnected -> "先连接相机 Wi‑Fi"
-                                        state.vm.ptpGpsStatus.phase ==
-                                            com.lutcamera.lutcamerapro.network.nikon.gps.NikonPtpGpsScheduler.Phase.DISABLED ->
-                                            "先在设置里打开 Wi‑Fi PTP 推送"
-                                        else -> "校时 + 0x9523，把手机当前位置写进机身"
-                                    },
-                                    style = DoukType.label,
-                                    color = DoukColors.textTertiary
-                                )
-                            }
-                        },
-                        enabled = state.isConnected && state.vm.ptpGpsStatus.phase !=
-                            com.lutcamera.lutcamerapro.network.nikon.gps.NikonPtpGpsScheduler.Phase.DISABLED,
-                        onClick = {
-                            showMore = false
-                            state.vm.pushPtpGpsNow()
-                            state.lastHint = "已请求通过 Wi‑Fi PTP 推送 GPS，结果见设置页状态"
-                        }
-                    )
-                    DropdownMenuItem(
-                        text = {
-                            Column {
-                                Text("间隔拍摄", style = DoukType.body, color = DoukColors.textPrimary)
-                                Text(
-                                    if (state.intervalRunning) "进行中：${state.intervalProgress}" else "按设定间隔自动按快门，可随时停止",
-                                    style = DoukType.label,
-                                    color = DoukColors.textTertiary
-                                )
-                            }
-                        },
-                        onClick = {
-                            showMore = false
-                            if (state.intervalRunning) state.stopIntervalShooting() else showInterval = true
-                        }
-                    )
-                    DropdownMenuItem(
-                        text = {
-                            Column {
-                                Text("版权与 IPTC", style = DoukType.body, color = DoukColors.textPrimary)
-                                Text(
-                                    "打开设置页，可从相机读入",
-                                    style = DoukType.label,
-                                    color = DoukColors.textTertiary
-                                )
-                            }
-                        },
-                        onClick = {
-                            showMore = false
-                            state.showCopyrightSheet = true
-                        }
+                    Icon(
+                        Icons.Rounded.MoreVert,
+                        contentDescription = "更多",
+                        tint = DoukColors.textPrimary,
+                        modifier = Modifier.size(13.dp)
                     )
                 }
             }
@@ -456,55 +365,71 @@ fun ControlScreen(
         }
     }
 
-    editing?.let { target ->
-        val isDrive = target.param.key == "drive"
-        ParamPickerCard(
-            state = state,
-            target = target,
-            stack = 0,
-            focusable = true,
-            onDismiss = { editing = null; burstEditing = null },
-            onPick = { option ->
-                val pickedKey = target.param.key
-                state.setParam(pickedKey, option)
-                // 选到「低速连拍 CL」后，释放模式卡片继续留着，
-                // 并在左侧展开「连拍张数」卡；选到其它档位就一起收起。
-                if (pickedKey == "drive" &&
-                    (option.contains("低速连拍") || option.contains("CL")) &&
-                    state.optionsOf("burstCount").isNotEmpty()
-                ) {
-                    editing = target
-                    burstEditing = state.cameraParams.firstOrNull { it.key == "burstCount" }
-                        ?.let { ParamEdit(it, target.anchor) }
-                } else {
+    // 参数卡、间隔拍摄现在挂在主窗口的 DoukOverlayHost 上。
+    // 这样它们不再位于 Popup / Dialog 的独立 Window，Backdrop 的 layerBackdrop
+    // 才能录到页面背景，做出真正的折射玻璃。
+    val overlayHost = LocalDoukOverlayHost.current
+    LaunchedEffect(overlayHost, editing, burstEditing, showInterval, showMore) {
+        if (overlayHost == null) return@LaunchedEffect
+        if (editing == null && burstEditing == null && !showInterval && !showMore) {
+            // 不立刻把浮层抽掉：留一小段给菜单播退场，否则遮罩和玻璃卡会硬切。
+            delay(220)
+            overlayHost.hide()
+            return@LaunchedEffect
+        }
+        overlayHost.show {
+            MenuReveal(visible = showMore) {
+                ControlMoreMenuOverlay(
+                    state = state,
+                    onDismiss = { showMore = false },
+                    onOpenInterval = {
+                        showMore = false
+                        if (state.intervalRunning) state.stopIntervalShooting() else showInterval = true
+                    },
+                )
+            }
+            ControlOverlayLayer(
+                state = state,
+                editing = editing,
+                burstEditing = burstEditing,
+                showInterval = showInterval,
+                onDismissParams = { editing = null; burstEditing = null },
+                onPickMain = { target, option ->
+                    val pickedKey = target.param.key
+                    state.setParam(pickedKey, option)
+                    // 选到「低速连拍 CL」后，释放模式卡片继续留着，
+                    // 并在左侧展开「连拍张数」卡；选到其它档位就一起收起。
+                    if (pickedKey == "drive" &&
+                        (option.contains("低速连拍") || option.contains("CL")) &&
+                        state.optionsOf("burstCount").isNotEmpty()
+                    ) {
+                        editing = target
+                        burstEditing = state.cameraParams.firstOrNull { it.key == "burstCount" }
+                            ?.let { ParamEdit(it, target.anchor) }
+                    } else {
+                        editing = null
+                        burstEditing = null
+                    }
+                },
+                onPickBurst = { option ->
+                    // 直接选张数时，如果当前不在低速连拍，顺手切到 CL，
+                    // 选完立刻显示「低速连拍 CL ｜ N 张」，不会出现选了没反应。
+                    val currentDrive = state.valueOf("drive")
+                    if (!currentDrive.contains("低速连拍") && !currentDrive.contains("CL")) {
+                        state.optionsOf("drive")
+                            .firstOrNull { it.contains("低速连拍") || it.contains("CL") }
+                            ?.let { state.setParam("drive", it) }
+                    }
+                    state.setParam("burstCount", option)
                     editing = null
                     burstEditing = null
-                }
-            }
-        )
+                },
+                onDismissInterval = { showInterval = false },
+            )
+        }
     }
-    burstEditing?.let { target ->
-        ParamPickerCard(
-            state = state,
-            target = target,
-            stack = 1,
-            focusable = false,
-            maxOptionsHeight = 250.dp,
-            onDismiss = { burstEditing = null },
-            onPick = { option ->
-                // 直接选张数时，如果当前不在低速连拍，顺手切到 CL，
-                // 选完立刻显示「低速连拍 CL ｜ N 张」，不会出现选了没反应。
-                val currentDrive = state.valueOf("drive")
-                if (!currentDrive.contains("低速连拍") && !currentDrive.contains("CL")) {
-                    state.optionsOf("drive")
-                        .firstOrNull { it.contains("低速连拍") || it.contains("CL") }
-                        ?.let { state.setParam("drive", it) }
-                }
-                state.setParam("burstCount", option)
-                editing = null
-                burstEditing = null
-            }
-        )
+    DisposableEffect(overlayHost) {
+        onDispose { overlayHost?.hide() }
     }
 
     // 拍完直接看刚拍的那张：全屏黑底，点右上角关闭；不打断下一次快门
@@ -516,6 +441,7 @@ fun ControlScreen(
                 decorFitsSystemWindows = false
             )
         ) {
+            DoukDialogWindowAnimations(com.lutcamera.lutcamerapro.R.style.DoukDialogWindowAnimation)
             Box(modifier = Modifier.fillMaxSize().background(Color.Black)) {
                 Image(
                     bitmap = bmp.asImageBitmap(),
@@ -564,22 +490,11 @@ fun ControlScreen(
             }
         }
     }
-    if (showInterval) {
-        IntervalShootDialog(
-            running = state.intervalRunning,
-            progress = state.intervalProgress,
-            onDismiss = { showInterval = false },
-            onStart = { interval, total ->
-                state.startIntervalShooting(interval, total)
-            },
-            onStop = { state.stopIntervalShooting() }
-        )
-    }
 }
 
 /** 间隔拍摄设置：应用侧按秒循环按快门，不伪装成相机菜单里的定时器 */
 @Composable
-private fun IntervalShootDialog(
+private fun IntervalShootCard(
     running: Boolean,
     progress: String,
     onDismiss: () -> Unit,
@@ -588,15 +503,14 @@ private fun IntervalShootDialog(
 ) {
     var interval by remember { mutableStateOf("10") }
     var total by remember { mutableStateOf("10") }
-    Dialog(onDismissRequest = onDismiss) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(24.dp))
-                .doukCardSurface(RoundedCornerShape(24.dp))
-                .padding(DoukSpace.lg),
-            verticalArrangement = Arrangement.spacedBy(DoukSpace.sm)
-        ) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(24.dp))
+            .doukPopoverGlass(RoundedCornerShape(24.dp))
+            .padding(DoukSpace.lg),
+        verticalArrangement = Arrangement.spacedBy(DoukSpace.sm)
+    ) {
             Text("间隔拍摄", style = DoukType.h2, color = DoukColors.textPrimary)
             Text(
                 "点开始后先等一个间隔再拍第一张，之后按设定间隔连拍；相机会按当前释放模式拍摄。",
@@ -643,30 +557,316 @@ private fun IntervalShootDialog(
             }
         }
     }
-}
 @Composable
-private fun ModeSwitch(selected: CaptureMode, onSelect: (CaptureMode) -> Unit) {
-    Row(
-        modifier = Modifier
-            .clip(DoukShapes.pill)
-            .background(DoukColors.surfaceMuted)
-            .padding(3.dp)
-    ) {
-        CaptureMode.entries.forEach { mode ->
-            val active = mode == selected
+private fun ControlOverlayLayer(
+    state: DoukState,
+    editing: ParamEdit?,
+    burstEditing: ParamEdit?,
+    showInterval: Boolean,
+    onDismissParams: () -> Unit,
+    onPickMain: (ParamEdit, String) -> Unit,
+    onPickBurst: (String) -> Unit,
+    onDismissInterval: () -> Unit
+) {
+    val scrimInteraction = remember { MutableInteractionSource() }
+    val cardInteraction = remember { MutableInteractionSource() }
+
+    if (showInterval) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color.Black.copy(alpha = 0.28f))
+                .clickable(
+                    interactionSource = scrimInteraction,
+                    indication = null
+                ) { onDismissInterval() },
+            contentAlignment = Alignment.Center
+        ) {
             Box(
                 modifier = Modifier
-                    .clip(DoukShapes.pill)
-                    .background(if (active) DoukColors.surface else Color.Transparent)
-                    .clickable { onSelect(mode) }
-                    .padding(horizontal = 15.dp, vertical = 6.dp)
+                    .padding(horizontal = 26.dp)
+                    .clickable(
+                        interactionSource = cardInteraction,
+                        indication = null
+                    ) { }
             ) {
-                Text(
-                    mode.label,
-                    style = DoukType.caption,
-                    fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
-                    color = if (active) DoukColors.accent else DoukColors.textSecondary
+                IntervalShootCard(
+                    running = state.intervalRunning,
+                    progress = state.intervalProgress,
+                    onDismiss = onDismissInterval,
+                    onStart = { interval, total ->
+                        state.startIntervalShooting(interval, total)
+                    },
+                    onStop = { state.stopIntervalShooting() }
                 )
+            }
+        }
+        BackHandler(onBack = onDismissInterval)
+        return
+    }
+
+    if (editing == null && burstEditing == null) return
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .clickable(
+                interactionSource = scrimInteraction,
+                indication = null
+            ) { onDismissParams() }
+    ) {
+        editing?.let { target ->
+            ParamPickerCard(
+                state = state,
+                target = target,
+                stack = 0,
+                onPick = { option -> onPickMain(target, option) }
+            )
+        }
+        burstEditing?.let { target ->
+            ParamPickerCard(
+                state = state,
+                target = target,
+                stack = 1,
+                maxOptionsHeight = 250.dp,
+                onPick = { option -> onPickBurst(option) }
+            )
+        }
+    }
+    BackHandler(onBack = onDismissParams)
+}
+
+@Composable
+private fun MenuReveal(
+    visible: Boolean,
+    content: @Composable () -> Unit
+) {
+    // 浮层内容往往是在「打开」时才第一次组合，如果直接写 visible=true，
+    // AnimatedVisibility 会把首帧当作静止态，看起来没有入场。用初始 false 的
+    // MutableTransitionState，保证第一次打开也有缩放淡入。
+    val visibleState = remember { MutableTransitionState(false) }
+    visibleState.targetState = visible
+    AnimatedVisibility(
+        visibleState = visibleState,
+        modifier = Modifier.fillMaxSize(),
+        // 慢一点淡入，缩放交给带回弹的曲线，避免 150ms 内亮度和尺寸一起跳到终点。
+        enter = fadeIn(tween(durationMillis = 230, easing = DoukMotion.decelerate)) +
+            scaleIn(
+                animationSpec = tween(durationMillis = 300, easing = DoukMotion.spring),
+                initialScale = 0.955f,
+                transformOrigin = TransformOrigin(1f, 0f)
+            ),
+        exit = fadeOut(tween(durationMillis = 190, easing = DoukMotion.decelerate)) +
+            scaleOut(
+                animationSpec = tween(durationMillis = 210, easing = DoukMotion.decelerate),
+                targetScale = 0.97f,
+                transformOrigin = TransformOrigin(1f, 0f)
+            )
+    ) {
+        content()
+    }
+}
+
+@Composable
+private fun ControlMoreMenuOverlay(
+    state: DoukState,
+    onDismiss: () -> Unit,
+    onOpenInterval: () -> Unit
+) {
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            // 原来是整屏一层平铺的灰，亮暗一刀切；改成自上而下衰减的渐变，
+            // 菜单一侧略深、越往下越透，收放时不会出现整块灰突然亮灭。
+            .background(
+                Brush.verticalGradient(
+                    0f to Color(0xFF23262E).copy(alpha = 0.14f),
+                    0.55f to Color(0xFF23262E).copy(alpha = 0.07f),
+                    1f to Color.Transparent
+                )
+            )
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null
+            ) { onDismiss() }
+    ) {
+        Column(
+            modifier = Modifier
+                .align(Alignment.TopEnd)
+                .statusBarsPadding()
+                .padding(top = 54.dp, end = 10.dp)
+                .width(268.dp)
+                .doukShadow(18.dp, DoukShapes.card)
+                .clip(DoukShapes.card)
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null
+                ) { }
+                .doukPopoverGlass(DoukShapes.card, fillAlpha = 0.34f)
+                .padding(vertical = 8.dp)
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = DoukSpace.md, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("应用接管相机", style = DoukType.body, color = DoukColors.textPrimary)
+                    Text("关掉之后机身按键恢复正常", style = DoukType.label, color = DoukColors.textTertiary)
+                }
+                Switch(
+                    checked = state.hostControlTaken,
+                    onCheckedChange = { state.setHostControl(it) },
+                    colors = SwitchDefaults.colors(checkedTrackColor = DoukColors.accent)
+                )
+            }
+            HorizontalDivider(color = DoukColors.divider.copy(alpha = 0.55f))
+            ControlMenuRow(
+                icon = Icons.Rounded.Refresh,
+                title = "刷新相机参数",
+                subtitle = "重新读取机身当前值，拨盘改过也能对齐",
+                onClick = {
+                    onDismiss()
+                    state.vm.refreshCameraParams()
+                }
+            )
+            val gpsReady = state.isConnected && state.vm.ptpGpsStatus.phase !=
+                com.lutcamera.lutcamerapro.network.nikon.gps.NikonPtpGpsScheduler.Phase.DISABLED
+            ControlMenuRow(
+                icon = Icons.Rounded.MyLocation,
+                title = "立即推送 GPS 数据",
+                subtitle = when {
+                    !state.isConnected -> "先连接相机 Wi‑Fi"
+                    state.vm.ptpGpsStatus.phase ==
+                        com.lutcamera.lutcamerapro.network.nikon.gps.NikonPtpGpsScheduler.Phase.DISABLED ->
+                        "先在设置里打开 Wi‑Fi PTP 推送"
+                    else -> "校时 + 0x9523，把手机当前位置写进机身"
+                },
+                enabled = gpsReady,
+                onClick = {
+                    onDismiss()
+                    state.vm.pushPtpGpsNow()
+                    state.lastHint = "已请求通过 Wi‑Fi PTP 推送 GPS，结果见设置页状态"
+                }
+            )
+            ControlMenuRow(
+                icon = Icons.Rounded.Timer,
+                title = "间隔拍摄",
+                subtitle = if (state.intervalRunning) "进行中：${state.intervalProgress}"
+                else "按设定间隔自动按快门，可随时停止",
+                onClick = onOpenInterval
+            )
+            ControlMenuRow(
+                icon = Icons.Rounded.PhotoLibrary,
+                title = "版权与 IPTC",
+                subtitle = "打开设置页，可从相机读入",
+                onClick = {
+                    onDismiss()
+                    state.showCopyrightSheet = true
+                }
+            )
+        }
+    }
+    BackHandler(onBack = onDismiss)
+}
+
+@Composable
+private fun ControlMenuRow(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    title: String,
+    subtitle: String,
+    enabled: Boolean = true,
+    onClick: () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(enabled = enabled, onClick = onClick)
+            .padding(horizontal = DoukSpace.md, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Icon(
+            icon,
+            contentDescription = null,
+            tint = if (enabled) DoukColors.textSecondary else DoukColors.textTertiary.copy(alpha = 0.4f),
+            modifier = Modifier.size(18.dp)
+        )
+        Spacer(modifier = Modifier.width(10.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                title,
+                style = DoukType.body,
+                color = if (enabled) DoukColors.textPrimary else DoukColors.textTertiary.copy(alpha = 0.55f)
+            )
+            Text(subtitle, style = DoukType.label, color = DoukColors.textTertiary)
+        }
+        if (enabled) {
+            Icon(
+                Icons.Rounded.ChevronRight,
+                contentDescription = null,
+                tint = DoukColors.textTertiary.copy(alpha = 0.55f),
+                modifier = Modifier.size(14.dp)
+            )
+        }
+    }
+}
+
+@Composable
+private fun ModeSwitch(selected: CaptureMode, onSelect: (CaptureMode) -> Unit) {
+    val index = CaptureMode.entries.indexOf(selected).coerceAtLeast(0)
+    BoxWithConstraints(
+        modifier = Modifier
+            .width(112.dp)
+            .height(30.dp)
+            .clip(DoukShapes.pill)
+            .doukCardSurface(DoukShapes.pill, fillAlpha = 0.46f)
+            .padding(2.dp)
+    ) {
+        val itemWidth = maxWidth / CaptureMode.entries.size
+        val offset by animateDpAsState(
+            targetValue = itemWidth * index.toFloat(),
+            animationSpec = spring(
+                dampingRatio = 0.72f,
+                stiffness = Spring.StiffnessMediumLow
+            ),
+            label = "modeSwitchOffset"
+        )
+        Box(
+            modifier = Modifier
+                .offset(x = offset)
+                .width(itemWidth)
+                .height(26.dp)
+                .clip(DoukShapes.pill)
+                .background(DoukColors.surface.copy(alpha = 0.66f))
+                .border(0.8.dp, Color.White.copy(alpha = 0.36f), DoukShapes.pill)
+        )
+        Row(modifier = Modifier.fillMaxSize()) {
+            CaptureMode.entries.forEach { mode ->
+                val active = mode == selected
+                val textScale by animateFloatAsState(
+                    targetValue = if (active) 1f else 0.94f,
+                    animationSpec = spring(dampingRatio = 0.7f, stiffness = Spring.StiffnessMedium),
+                    label = "modeSwitchText"
+                )
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxSize()
+                        .clip(DoukShapes.pill)
+                        .clickable { onSelect(mode) },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        mode.label,
+                        style = DoukType.caption,
+                        fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+                        color = if (active) DoukColors.accent else DoukColors.textSecondary,
+                        modifier = Modifier.graphicsLayer {
+                            scaleX = textScale
+                            scaleY = textScale
+                        }
+                    )
+                }
             }
         }
     }
@@ -782,9 +982,8 @@ private fun FloatingShutter(
 
     Row(
         modifier = modifier
-            .doukShadow(DoukElevation.raised, DoukShapes.pill)
-            .clip(DoukShapes.pill)
-            .doukCardSurface(DoukShapes.pill)
+            // 与底部 Douk 栏同观感；这里在 Backdrop 源内部，不能做实时折射，否则递归采样。
+            .doukDockLook(DoukShapes.pill)
             .padding(horizontal = DoukSpace.md, vertical = DoukSpace.xs),
         horizontalArrangement = Arrangement.spacedBy(DoukSpace.lg),
         verticalAlignment = Alignment.CenterVertically
@@ -864,7 +1063,7 @@ private fun FloatingShutter(
                 modifier = Modifier
                     .width(176.dp)
                     .clip(RoundedCornerShape(18.dp))
-                    .doukCardSurface(RoundedCornerShape(18.dp))
+                    .doukDialogSurface(RoundedCornerShape(18.dp), forceLight = !DoukColors.isDark)
             ) {
                 listOf(0 to "立即拍摄", 2 to "2 秒", 5 to "5 秒", 10 to "10 秒", 20 to "20 秒")
                     .forEach { (seconds, label) ->
@@ -903,10 +1102,8 @@ fun FullscreenPreview(state: DoukState) {
 private fun ParamPickerCard(
     state: DoukState,
     target: ParamEdit,
-    onDismiss: () -> Unit,
     onPick: (String) -> Unit,
     stack: Int = 0,
-    focusable: Boolean = true,
     maxOptionsHeight: androidx.compose.ui.unit.Dp = 420.dp
 ) {
     val density = LocalDensity.current
@@ -928,20 +1125,40 @@ private fun ParamPickerCard(
         (windowHeightPx - estimatedHeightPx - with(density) { 20.dp.roundToPx() })
             .coerceAtLeast(with(density) { 20.dp.roundToPx() })
     )
-    Popup(
-        alignment = Alignment.TopStart,
-        offset = IntOffset(x, y),
-        onDismissRequest = onDismiss,
-        properties = PopupProperties(focusable = focusable)
+    // 参数卡贴在参数行右侧展开：从锚点一侧轻微放大 + 淡入，
+    // 不做整屏位移，避免手指点完还要追着卡片看。
+    val appear = remember { Animatable(0f) }
+    LaunchedEffect(Unit) {
+        appear.animateTo(
+            targetValue = 1f,
+            animationSpec = spring(
+                dampingRatio = 0.68f,
+                stiffness = Spring.StiffnessMediumLow
+            )
+        )
+    }
+    Column(
+        modifier = Modifier
+            .offset { IntOffset(x, y) }
+            .width(cardWidth)
+            .graphicsLayer {
+                val p = appear.value
+                alpha = p
+                val scale = 0.90f + 0.10f * p
+                scaleX = scale
+                scaleY = scale
+                translationX = (1f - p) * 10.dp.toPx()
+                transformOrigin = TransformOrigin(1f, 0.08f)
+            }
+            .doukShadow(DoukElevation.raised, RoundedCornerShape(22.dp))
+            .clip(RoundedCornerShape(22.dp))
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null
+            ) { }
+            .doukPopoverGlass(RoundedCornerShape(22.dp))
+            .padding(vertical = DoukSpace.sm)
     ) {
-        Column(
-            modifier = Modifier
-                .width(cardWidth)
-                .doukShadow(DoukElevation.raised, RoundedCornerShape(22.dp))
-                .clip(RoundedCornerShape(22.dp))
-                .doukCardSurface(RoundedCornerShape(22.dp))
-                .padding(vertical = DoukSpace.sm)
-        ) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1025,7 +1242,6 @@ private fun ParamPickerCard(
             }
         }
     }
-}
 
 /** 参数组：左名称、右当前值、尾部 chevron，行间细分割线；不可写的行置灰并标「机身锁定」 */
 @Composable

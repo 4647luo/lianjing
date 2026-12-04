@@ -24,7 +24,23 @@ import androidx.compose.runtime.setValue
  */
 object MockCamera {
 
-    var active by mutableStateOf(false)
+    /**
+     * 只在 debug 包里生效。
+     *
+     * release 包里这是常量 false，R8 会把整条模拟取景分支折掉，
+     * 正式版既不会出现合成画面，也不会把这段测试代码留在可执行路径上。
+     */
+    val ENABLED: Boolean = com.lutcamera.lutcamerapro.BuildConfig.DEBUG
+
+    private var requested by mutableStateOf(false)
+
+    /** 外部只读：release 恒 false，debug 下由 [setActive] 打开 */
+    val active: Boolean
+        get() = ENABLED && requested
+
+    fun setActive(value: Boolean) {
+        requested = if (ENABLED) value else false
+    }
 
     private const val W = 1280
     private const val H = 720

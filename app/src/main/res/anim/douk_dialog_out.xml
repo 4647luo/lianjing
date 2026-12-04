@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<set xmlns:android="http://schemas.android.com/apk/res/android"
+    android:interpolator="@android:interpolator/fast_out_linear_in">
+    <!--
+        只淡出，不再缩放整个 Window。
+        Dialog 的遮罩是铺满全屏的，缩放 Window 会让浅色遮罩一起收缩，
+        边缘露出一圈页面底色，看起来像「灰幕抽了一下」。卡片自身的退场
+        交给 Compose 里的 progress 动画。
+    -->
+    <alpha
+        android:fromAlpha="1.0"
+        android:toAlpha="0.0"
+        android:duration="180" />
+</set>

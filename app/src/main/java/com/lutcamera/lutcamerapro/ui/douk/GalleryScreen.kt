@@ -15,6 +15,18 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.MutableTransitionState
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -42,6 +54,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
@@ -77,8 +90,10 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -95,9 +110,11 @@ import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
@@ -109,8 +126,6 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
 import android.widget.Toast
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -165,7 +180,14 @@ internal data class GalleryItem(
     /** 合并后除主图外的其它句柄（RAW 等），保存时一并写出；键是 handle，值是文件名 */
     val extraHandles: List<Pair<Int, String>> = emptyList(),
     /** 应用内同一张 RAW/JPG 配对时，除主图外需要一起预览/删除的文件名 */
-    val extraFiles: List<String> = emptyList()
+    val extraFiles: List<String> = emptyList(),
+    /**
+     * 打开前预扫到的 HDR 标记：true 时查看页不再先铺 SDR 缩略图，
+     * 直接等 HDR 解码后上屏，避免“SDR 跳 HDR”；null 表示还没扫过。
+     */
+    val hdrHint: Boolean? = null,
+    /** 应用内照片在公共目录里的绝对路径：日期头要读它的 EXIF GPS 反查地名 */
+    val localPath: String? = null
 ) {
     /** 去重后的格式集合，单格式时就是 ext */
     val formatSet: List<String> get() = formats.ifEmpty { listOf(ext) }.map { it.lowercase() }.distinct()
@@ -177,7 +199,7 @@ internal data class GalleryItem(
                 "jpg", "jpeg" -> "JPG"
                 "nef", "nrw", "dng" -> "RAW"
                 "png" -> "PNG"
-                "heic", "heif" -> "HEIC"
+                "heic", "heif", "hif" -> "HEIC"
                 "mp4" -> "MP4"
                 "mov" -> "MOV"
                 else -> null
@@ -230,7 +252,7 @@ internal data class GalleryFilter(
                 "JPG" -> item.formatSet.any { it in setOf("jpg", "jpeg") }
                 "RAW" -> item.formatSet.any { it in setOf("nef", "nrw", "dng") }
                 "PNG" -> "png" in item.formatSet
-                "HEIC" -> item.formatSet.any { it in setOf("heic", "heif") }
+                "HEIC" -> item.formatSet.any { it in setOf("heic", "heif", "hif") }
                 "MP4" -> "mp4" in item.formatSet
                 "MOV" -> "mov" in item.formatSet
                 else -> true
@@ -691,17 +713,43 @@ fun GalleryScreen(
         Spacer(modifier = Modifier.height(4.dp))
     }
 
-        // 「照片 / 相册」：从底部 dock 的「图库」二次点击弹出，浮在 dock 上方
-        if (showViewSwitch) {
+        // 「照片 / 相册」：从底部 dock 的「图库」二次点击弹出，贴在 Douk 栏上方。
+        // 不再铺灰色遮罩，卡片从底栏方向滑入；再点一次「图库」收起。
+        AnimatedVisibility(
+            visible = showViewSwitch,
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .fillMaxSize(),
+            enter = fadeIn(tween(durationMillis = 170)) +
+                slideInVertically(
+                    animationSpec = tween(durationMillis = 280, easing = DoukMotion.spring),
+                    initialOffsetY = { it / 5 }
+                ) +
+                scaleIn(
+                    animationSpec = tween(durationMillis = 280, easing = DoukMotion.spring),
+                    initialScale = 0.96f,
+                    transformOrigin = TransformOrigin(0.5f, 1f)
+                ),
+            exit = fadeOut(tween(durationMillis = 150)) +
+                slideOutVertically(
+                    animationSpec = tween(durationMillis = 190, easing = DoukMotion.decelerate),
+                    targetOffsetY = { it / 6 }
+                ) +
+                scaleOut(
+                    animationSpec = tween(durationMillis = 190, easing = DoukMotion.decelerate),
+                    targetScale = 0.97f,
+                    transformOrigin = TransformOrigin(0.5f, 1f)
+                )
+        ) {
             Box(
                 modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .fillMaxWidth()
-                    .padding(bottom = 112.dp),
-                contentAlignment = Alignment.Center
+                    .fillMaxSize()
+                    .padding(start = 18.dp, end = 18.dp, bottom = 104.dp),
+                contentAlignment = Alignment.BottomCenter
             ) {
                 GalleryViewSwitch(
                     current = galleryView,
+                    modifier = Modifier.fillMaxWidth(),
                     onPick = {
                         galleryView = it
                         showViewSwitch = false
@@ -717,7 +765,7 @@ fun GalleryScreen(
 
     if (confirmDelete) {
         val count = selected.size
-        AlertDialog(
+        DoukAlertDialog(
             onDismissRequest = { confirmDelete = false },
             title = { Text("删除 $count 张照片？") },
             text = { Text("这些照片来自应用下载目录（Pictures/连镜、DCIM/连镜），删除后无法恢复；相机与手机相册里的原图不受影响。") },
@@ -743,48 +791,174 @@ fun GalleryScreen(
 
 
 
-    if (showSourceMenu) {
-        Dialog(onDismissRequest = { showSourceMenu = false }) {
-            Column(
-                modifier = Modifier
-                    .clip(DoukShapes.card)
-                    .doukCardSurface(DoukShapes.card)
-                    .padding(vertical = 10.dp)
+    // 来源菜单与右上角「更多」都挂主窗口浮层：Popup / DropdownMenu 是独立 Window，
+    // Backdrop Glass 读不到页面的 layerBackdrop 背景，只能退化成半透明白底。
+    val overlayHost = LocalDoukOverlayHost.current
+    LaunchedEffect(overlayHost, showSourceMenu, showMoreMenu, showFilter) {
+        if (overlayHost == null) return@LaunchedEffect
+        if (!showSourceMenu && !showMoreMenu) {
+            // 留出退场时间，遮罩和玻璃卡不会硬切消失。
+            delay(220)
+            overlayHost.hide()
+            return@LaunchedEffect
+        }
+        overlayHost.show {
+            MenuReveal(
+                visible = showSourceMenu,
+                origin = TransformOrigin(0.5f, 0.5f)
             ) {
-                GallerySource.entries.forEach { item ->
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(Color.Black.copy(alpha = 0.10f))
+                        .clickable(
+                            interactionSource = remember { androidx.compose.foundation.interaction.MutableInteractionSource() },
+                            indication = null
+                        ) { showSourceMenu = false },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth(0.86f)
+                            .widthIn(max = 320.dp)
+                            .doukShadow(18.dp, DoukShapes.card)
+                            .clip(DoukShapes.card)
+                            .clickable(
+                                interactionSource = remember { androidx.compose.foundation.interaction.MutableInteractionSource() },
+                                indication = null
+                            ) { }
+                            .doukPopoverGlass(DoukShapes.card, fillAlpha = 0.36f)
+                            .padding(vertical = 10.dp)
+                    ) {
+                        GallerySource.entries.forEach { item ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable {
+                                        source = item
+                                        showSourceMenu = false
+                                    }
+                                    .padding(horizontal = 20.dp, vertical = 14.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    if (item == GallerySource.PHONE) Icons.Rounded.Smartphone else Icons.Rounded.PhotoLibrary,
+                                    contentDescription = null,
+                                    tint = DoukColors.textSecondary,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(modifier = Modifier.size(10.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(item.label, fontSize = 14.sp, color = DoukColors.textPrimary)
+                                    Text(item.hint, fontSize = 11.sp, color = DoukColors.textTertiary)
+                                }
+                                if (item == source) {
+                                    Icon(
+                                        Icons.Rounded.Check,
+                                        contentDescription = null,
+                                        tint = DoukColors.accent,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+                BackHandler { showSourceMenu = false }
+            }
+
+            MenuReveal(
+                visible = showMoreMenu,
+                origin = TransformOrigin(1f, 0f)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        // 图库「更多」的灰色背景也换成渐变，顶部菜单处略深、底部完全透明，
+                        // 和白色照片墙衔接时不会再出现一条明显的灰边。
+                        .background(
+                            Brush.verticalGradient(
+                                0f to Color(0xFF23262E).copy(alpha = 0.14f),
+                                0.55f to Color(0xFF23262E).copy(alpha = 0.07f),
+                                1f to Color.Transparent
+                            )
+                        )
+                        .clickable(
+                            interactionSource = remember { androidx.compose.foundation.interaction.MutableInteractionSource() },
+                            indication = null
+                        ) {
+                            showMoreMenu = false
+                            showFilter = false
+                        }
+                ) {
                     Row(
                         modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable {
-                                source = item
-                                showSourceMenu = false
-                            }
-                            .padding(horizontal = 20.dp, vertical = 14.dp),
-                        verticalAlignment = Alignment.CenterVertically
+                            .fillMaxSize()
+                            .statusBarsPadding()
+                            // 卡片从“更多”按钮下方留一点呼吸位；88dp 在真机上显得离按钮太远，
+                            // 收到 72dp，既不贴按钮也不会在中间空出一大块。
+                            .padding(top = 72.dp, end = 10.dp),
+                        horizontalArrangement = Arrangement.End,
+                        verticalAlignment = Alignment.Top
                     ) {
-                        Icon(
-                            if (item == GallerySource.PHONE) Icons.Rounded.Smartphone else Icons.Rounded.PhotoLibrary,
-                            contentDescription = null,
-                            tint = DoukColors.textSecondary,
-                            modifier = Modifier.size(18.dp)
-                        )
-                        Spacer(modifier = Modifier.size(10.dp))
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(item.label, fontSize = 14.sp, color = DoukColors.textPrimary)
-                            Text(item.hint, fontSize = 11.sp, color = DoukColors.textTertiary)
+                        if (showFilter) {
+                            GalleryFilterCard(
+                                current = filter,
+                                onApply = {
+                                    filter = it
+                                    showFilter = false
+                                },
+                                onDismiss = { showFilter = false }
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
                         }
-                        if (item == source) {
-                            Icon(
-                                Icons.Rounded.Check,
-                                contentDescription = null,
-                                tint = DoukColors.accent,
-                                modifier = Modifier.size(16.dp)
+                        Column(
+                            modifier = Modifier
+                                .width(206.dp)
+                                .doukShadow(18.dp, RoundedCornerShape(28.dp))
+                                .clip(RoundedCornerShape(28.dp))
+                                .doukPopoverGlass(RoundedCornerShape(28.dp), fillAlpha = 0.34f)
+                                .padding(vertical = 8.dp)
+                        ) {
+                            GalleryMenuRow(
+                                icon = Icons.Rounded.FilterList,
+                                label = if (filter.isActive) "筛选（已启用）" else "筛选",
+                                active = filter.isActive,
+                                onClick = { showFilter = !showFilter }
+                            )
+                            GalleryMenuRow(
+                                icon = Icons.Rounded.Check,
+                                label = "始终显示原图",
+                                active = showOriginal,
+                                trailingCheck = true,
+                                onClick = {
+                                    showOriginal = !showOriginal
+                                    DoukPrefs.galleryShowOriginal = showOriginal
+                                }
+                            )
+                            GalleryMenuRow(
+                                icon = Icons.Rounded.Label,
+                                label = "显示图片格式",
+                                active = showFormatBadge,
+                                trailingCheck = true,
+                                onClick = {
+                                    val v = !galleryFormatBadge.value
+                                    galleryFormatBadge.value = v
+                                    DoukPrefs.galleryShowFormatBadge = v
+                                }
                             )
                         }
                     }
                 }
+                BackHandler {
+                    showMoreMenu = false
+                    showFilter = false
+                }
             }
         }
+    }
+    DisposableEffect(overlayHost) {
+        onDispose { overlayHost?.hide() }
     }
 
     previewItem?.let { item ->
@@ -822,75 +996,8 @@ fun GalleryScreen(
         )
     }
 
-    // 「更多」浮层：整屏透明点击层负责“点空白收起”，两张白卡右上角并排
-    if (showMoreMenu) {
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .clickable(
-                    interactionSource = remember { androidx.compose.foundation.interaction.MutableInteractionSource() },
-                    indication = null
-                ) {
-                    showMoreMenu = false
-                    showFilter = false
-                }
-        )
-        Row(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(top = 62.dp, end = 10.dp),
-            horizontalArrangement = Arrangement.End,
-            verticalAlignment = Alignment.Top
-        ) {
-            if (showFilter) {
-                GalleryFilterCard(
-                    current = filter,
-                    onApply = {
-                        filter = it
-                        showFilter = false
-                    },
-                    onDismiss = { showFilter = false }
-                )
-                Spacer(modifier = Modifier.width(8.dp))
-            }
-            Column(
-                modifier = Modifier
-                    .width(206.dp)
-                    .doukShadow(16.dp, RoundedCornerShape(28.dp))
-                    .clip(RoundedCornerShape(28.dp))
-                    .doukCardSurface(RoundedCornerShape(28.dp))
-                    .padding(vertical = 8.dp)
-            ) {
-                GalleryMenuRow(
-                    icon = Icons.Rounded.FilterList,
-                    label = if (filter.isActive) "筛选（已启用）" else "筛选",
-                    active = filter.isActive,
-                    onClick = { showFilter = !showFilter }
-                )
-                GalleryMenuRow(
-                    icon = Icons.Rounded.Check,
-                    label = "始终显示原图",
-                    active = showOriginal,
-                    trailingCheck = true,
-                    onClick = {
-                        showOriginal = !showOriginal
-                        DoukPrefs.galleryShowOriginal = showOriginal
-                    }
-                )
-                GalleryMenuRow(
-                    icon = Icons.Rounded.Label,
-                    label = "显示图片格式",
-                    active = showFormatBadge,
-                    trailingCheck = true,
-                    onClick = {
-                        val v = !galleryFormatBadge.value
-                        galleryFormatBadge.value = v
-                        DoukPrefs.galleryShowFormatBadge = v
-                    }
-                )
-            }
-        }
-    }
+    // 「更多」与筛选已挪到 DoukOverlayHost：只有挂主窗口浮层，
+    // Backdrop 才能取到图库页背景做真正的折射玻璃。
 }
 
 /** 相机内：USB 通道走 GetObjectHandles，Wi‑Fi 通道走已枚举的存储列表。 */
@@ -915,7 +1022,7 @@ private fun mergePairedFormats(
     return groups.map { (_, group) ->
         val exts = group.map { it.fileName.substringAfterLast('.', "").lowercase() }.distinct()
         val preferred = group.firstOrNull {
-            it.fileName.substringAfterLast('.', "").lowercase() in setOf("jpg", "jpeg", "heic", "heif", "mov", "mp4")
+            it.fileName.substringAfterLast('.', "").lowercase() in setOf("jpg", "jpeg", "heic", "heif", "hif", "mov", "mp4")
         } ?: group.first()
         GalleryItem(
             key = preferred.handle,
@@ -1096,7 +1203,8 @@ private fun AppGallery(
                 formats = (listOf(mainExt) + extraExts).filter { it.isNotBlank() },
                 extraFiles = group.extras.map { it.name },
                 width = cachedBounds[index]?.first ?: 0,
-                height = cachedBounds[index]?.second ?: 0
+                height = cachedBounds[index]?.second ?: 0,
+                localPath = group.main.absolutePath
             )
         }
         items = baseItems
@@ -1209,6 +1317,7 @@ private fun PhoneGallery(
     filter: GalleryFilter = GalleryFilter()
 ) {
     val context = LocalContext.current
+    val openScope = rememberCoroutineScope()
     // Android 13 起读相册是 READ_MEDIA_IMAGES；Android 14 起还要接受
     // READ_MEDIA_VISUAL_USER_SELECTED 的「仅选中照片」部分授权。
     val permissions = when {
@@ -1402,7 +1511,23 @@ private fun PhoneGallery(
         items = visible,
                 selected = selected,
         headerOverride = "手机相册 ${visible.size} 张",
-        onOpen = onOpen,
+        // 点开前先读 1MB 找 HDR 标记：命中就让查看页直接出 HDR，
+        // 不再先铺一张 SDR 缩略图再跳成 HDR。普通图不受影响。
+        onOpen = { item ->
+            if (item.isVideo || item.origin != "phone") {
+                onOpen(item)
+            } else {
+                openScope.launch {
+                    val uri = ContentUris.withAppendedId(
+                        MediaStore.Images.Media.EXTERNAL_CONTENT_URI, item.key.toLong()
+                    )
+                    val hdr = withContext(Dispatchers.IO) {
+                        ImageDecode.probeHdrUri(context, uri)
+                    }
+                    onOpen(item.copy(hdrHint = hdr))
+                }
+            }
+        },
         onLongPress = onLongPress,
         onToggle = onToggle,
         onSelect = onSelect,
@@ -1415,7 +1540,7 @@ private fun PhoneGallery(
                     )
                     runCatching {
                         context.contentResolver.loadThumbnail(
-                            uri, android.util.Size(320, 320), null
+                            uri, android.util.Size(GALLERY_THUMB_SIDE, GALLERY_THUMB_SIDE), null
                         )?.asImageBitmap()
                     }.getOrNull()
                 } else {
@@ -1424,7 +1549,7 @@ private fun PhoneGallery(
                     val uri = ContentUris.withAppendedId(
                         MediaStore.Images.Media.EXTERNAL_CONTENT_URI, item.key.toLong()
                     )
-                    ImageDecode.decodeUri(context, uri, 320)
+                    ImageDecode.decodeUri(context, uri, GALLERY_THUMB_SIDE)
                 }
             }
         }
@@ -1435,6 +1560,7 @@ private fun PhoneGallery(
  * 统一的时间轴网格（照小米相册的样子做的）：按日分组、日期头左对齐、4 列贴边、
  * 长按进多选、选中项盖一层浅色 + 右上角圆形对勾。四个来源共用这一个网格。
  */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun PhotoGrid(
     items: List<GalleryItem>,
@@ -1456,6 +1582,22 @@ private fun PhotoGrid(
     val gridState = rememberLazyGridState()
     var columns by remember { mutableIntStateOf(DoukPrefs.galleryColumns) }
     val liveColumns by rememberUpdatedState(columns)
+    // 捏合改列数时，网格只会在下一帧直接重排。给整块网格一个很短的收缩回弹，
+    // 再叠加每格的定位动画，看起来才像「密度变了」而不是画面闪一下。
+    val gridPulse = remember { Animatable(1f) }
+    var lastColumns by remember { mutableIntStateOf(columns) }
+    LaunchedEffect(columns) {
+        if (lastColumns == columns) return@LaunchedEffect
+        lastColumns = columns
+        gridPulse.snapTo(0.945f)
+        gridPulse.animateTo(
+            targetValue = 1f,
+            animationSpec = spring(
+                dampingRatio = 0.78f,
+                stiffness = Spring.StiffnessMediumLow
+            )
+        )
+    }
     val totalGridItems = sections.size + items.size + if (hasMore) 1 else 0
     // 扁平索引：日期头占一格，其余是照片；拖动选择时按可见格子的 index 反查
     val flatItems = remember(sections, hasMore) {
@@ -1512,11 +1654,16 @@ private fun PhotoGrid(
             }
     }
 
+    Box(modifier = Modifier.fillMaxSize()) {
     LazyVerticalGrid(
         state = gridState,
         columns = GridCells.Fixed(columns),
         modifier = Modifier
             .fillMaxSize()
+            .graphicsLayer {
+                scaleX = gridPulse.value
+                scaleY = gridPulse.value
+            }
             .pointerInput(Unit) {
                 awaitEachGesture {
                     awaitFirstDown(requireUnconsumed = false)
@@ -1557,31 +1704,31 @@ private fun PhotoGrid(
                 span = { androidx.compose.foundation.lazy.grid.GridItemSpan(maxLineSpan) }
             ) {
                 val allUndated = sections.all { it.label == "未标注时间" }
-                Text(
-                    text = if (allUndated && headerOverride != null) {
-                        headerOverride
-                    } else {
-                        section.items.firstOrNull()?.let { first ->
-                            val suffix = when (first.origin) {
-                                "cam", "usb" -> "机身"
-                                "app" -> "应用"
-                                "phone" -> "手机"
-                                else -> null
-                            }
-                            if (suffix != null) "${section.label} ｜ $suffix" else section.label
-                        } ?: section.label
-                    },
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = DoukColors.textSecondary,
-                    modifier = Modifier.padding(start = 10.dp, top = 14.dp, bottom = 6.dp)
-                )
+                val headerText = if (allUndated && headerOverride != null) {
+                    headerOverride
+                } else {
+                    section.label
+                }
+                // 日期头右边不再标「机身 / 应用 / 手机」，改标这一天照片拍在哪儿（只留最后一级地名）
+                Row(
+                    modifier = Modifier.padding(start = 10.dp, top = 14.dp, bottom = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = headerText,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = DoukColors.textSecondary
+                    )
+                    if (!allUndated) DayPlaceLabel(section.items.firstOrNull())
+                }
             }
             // contentType 让网格能在滚动时复用同类型的 composition slot
             items(section.items, key = { it.stableKey }, contentType = { "thumb" }) { item ->
                 ThumbCell(
+                    modifier = Modifier.animateItem(),
                     item = item,
-                                        selected = item.stableKey in selected,
+                    selected = item.stableKey in selected,
                     selectionMode = selectionMode,
                     onClick = { if (selectionMode) onToggle(item) else onOpen(item) },
                     onLongPress = { onLongPress(item) },
@@ -1611,11 +1758,90 @@ private fun PhotoGrid(
             }
         }
     }
+
+    }
+}
+
+/** 地名润色：去括注、去掉重复的大地名、限制长度，日期头只留一小截。 */
+private fun tidyPlaceName(raw: String): String? {
+    var s = raw.substringBefore("(").substringBefore("（").trim()
+    if (s.length > 20) {
+        // Google 的 POI 名会把大地名再拼一遍：「广州职业技术大学东9宿舍楼广州职业技术大学」
+        for (len in minOf(12, s.length / 2) downTo 4) {
+            val head = s.substring(0, len)
+            val again = s.indexOf(head, 1)
+            if (again > 0) {
+                s = s.substring(0, again).trim()
+                break
+            }
+        }
+    }
+    return s.take(16).takeIf { it.isNotBlank() }
+}
+
+/** 日期头右边的地点：读这一组第一张图的 EXIF GPS，反查成「最后一级」地名。 */
+@Composable
+private fun DayPlaceLabel(item: GalleryItem?) {
+    val ctx = LocalContext.current
+    var place by remember(item?.stableKey) { mutableStateOf<String?>(null) }
+    LaunchedEffect(item?.stableKey) {
+        place = withContext(Dispatchers.IO) { dayPlaceOf(ctx, item) }
+    }
+    val text = place ?: return
+    Text(
+        text = "· $text",
+        fontSize = 12.sp,
+        color = DoukColors.textTertiary,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
+        modifier = Modifier.padding(start = 5.dp)
+    )
+}
+
+/** 地名缓存：同一张图只反查一次，滚动回来不再走网络。 */
+private val dayPlaceCache = java.util.concurrent.ConcurrentHashMap<String, String>()
+
+private fun dayPlaceOf(ctx: android.content.Context, item: GalleryItem?): String? {
+    if (item == null || item.isVideo || item.ext in setOf("mp4", "mov")) return null
+    val cacheKey = item.localPath ?: "phone:${item.key}"
+    dayPlaceCache[cacheKey]?.let { return it }
+    val latLon = runCatching {
+        val exif = if (item.localPath != null) {
+            androidx.exifinterface.media.ExifInterface(item.localPath)
+        } else {
+            ctx.contentResolver.openInputStream(
+                ContentUris.withAppendedId(
+                    MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                    item.key.toLong()
+                )
+            )?.use { androidx.exifinterface.media.ExifInterface(it) }
+        }
+        val out = FloatArray(2)
+        if (exif != null && exif.getLatLong(out)) out[0] to out[1] else null
+    }.getOrNull() ?: return null
+    val name = runCatching {
+        val geocoder = android.location.Geocoder(ctx, java.util.Locale.CHINA)
+        val address = geocoder
+            .getFromLocation(latLon.first.toDouble(), latLon.second.toDouble(), 1)
+            ?.firstOrNull()
+        // 只取最细的一级：POI 名 → 街道 → 区县，前面的省市镇统统不要
+        listOf(
+            address?.featureName,
+            address?.thoroughfare,
+            address?.subLocality,
+            address?.subAdminArea
+        ).firstOrNull { !it.isNullOrBlank() }
+            // POI 名字常带「(青山湖校区)」这类括注、还会把校名重复一遍，去掉括注再截短
+            ?.let { tidyPlaceName(it) }
+    }.getOrNull() ?: return null
+    dayPlaceCache[cacheKey] = name
+    return name
 }
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun ThumbCell(
+    modifier: Modifier = Modifier,
     item: GalleryItem,
     selected: Boolean,
     selectionMode: Boolean,
@@ -1630,7 +1856,7 @@ private fun ThumbCell(
     // 每格只观察自己那份状态：别的格子加载完不会让这一格重组。
     // 缩略图被 LRU 淘汰时状态会变回 null，这里跟着重新拉一次。
     val bitmap = GalleryThumbCache.stateOf(item.stableKey).value
-    // 【N-Link 对齐】失败重试：loader 返回 null（拉取失败/超时）时带退避重试，
+    // 【实测对齐】失败重试：loader 返回 null（拉取失败/超时）时带退避重试，
     // 最多 3 次；否则 key 不变 LaunchedEffect 不再触发，该格子永远空白。
     LaunchedEffect(item.stableKey, bitmap != null) {
         if (bitmap == null) {
@@ -1658,7 +1884,7 @@ private fun ThumbCell(
     val hitRef = androidx.compose.runtime.rememberUpdatedState(dragHit)
 
     Box(
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
             .aspectRatio(1f)
             .clip(RoundedCornerShape(2.dp))
@@ -1691,6 +1917,8 @@ private fun ThumbCell(
                 bitmap = bitmap,
                 contentDescription = item.fileName,
                 contentScale = ContentScale.Crop,
+                // 缩略图在四列网格里会被轻微放大，默认低质量过滤会把文字和边缘糊成一片。
+                filterQuality = FilterQuality.High,
                 modifier = Modifier.fillMaxSize()
             )
         } else {
@@ -1803,7 +2031,7 @@ private fun ThumbCell(
 }
 
 
-private val APP_IMAGE_EXTS = setOf("jpg", "jpeg", "png", "heic", "heif", "nef", "nrw", "dng")
+private val APP_IMAGE_EXTS = setOf("jpg", "jpeg", "png", "heic", "heif", "hif", "nef", "nrw", "dng")
 private val APP_VIDEO_EXTS = setOf("mp4", "mov")
 
 private data class AppGroup(
@@ -1899,7 +2127,7 @@ private fun groupAppFiles(files: List<File>): List<AppGroup> {
     val imageGroups = images.groupBy { file ->
         (file.parentFile?.absolutePath ?: "") to appFileBaseName(file.name).lowercase()
     }.map { (_, members) ->
-        val main = members.firstOrNull { ext(it) in setOf("jpg", "jpeg", "heic", "heif", "png") }
+        val main = members.firstOrNull { ext(it) in setOf("jpg", "jpeg", "heic", "heif", "hif", "png") }
             ?: members.first()
         AppGroup(
             main = main,
@@ -2173,9 +2401,9 @@ private fun GalleryFilterCard(
     Column(
         modifier = Modifier
             .width(300.dp)
-            .doukShadow(14.dp, RoundedCornerShape(28.dp))
+            .doukShadow(18.dp, RoundedCornerShape(28.dp))
             .clip(RoundedCornerShape(28.dp))
-            .doukCardSurface(RoundedCornerShape(28.dp))
+            .doukPopoverGlass(RoundedCornerShape(28.dp))
             .padding(horizontal = 16.dp, vertical = 14.dp)
     ) {
         Text("筛选", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = DoukColors.textPrimary)
@@ -2295,18 +2523,53 @@ internal enum class GalleryView { PHOTOS, ALBUMS }
  * 选中项是嵌在里面的一枚浅灰圆角块，不是选中态那种整条变色。
  */
 @Composable
+private fun MenuReveal(
+    visible: Boolean,
+    origin: TransformOrigin,
+    content: @Composable () -> Unit
+) {
+    // 浮层首次组合时 visible 已经是 true，普通 AnimatedVisibility 会把首帧当静止态；
+    // 初始 false 的 MutableTransitionState 才能保证第一次打开也有缩放淡入。
+    val visibleState = remember { MutableTransitionState(false) }
+    visibleState.targetState = visible
+    AnimatedVisibility(
+        visibleState = visibleState,
+        modifier = Modifier.fillMaxSize(),
+        enter = fadeIn(tween(durationMillis = 230, easing = DoukMotion.decelerate)) +
+            scaleIn(
+                animationSpec = tween(durationMillis = 300, easing = DoukMotion.spring),
+                initialScale = 0.955f,
+                transformOrigin = origin
+            ),
+        exit = fadeOut(tween(durationMillis = 190, easing = DoukMotion.decelerate)) +
+            scaleOut(
+                animationSpec = tween(durationMillis = 210, easing = DoukMotion.decelerate),
+                targetScale = 0.97f,
+                transformOrigin = origin
+            )
+    ) {
+        content()
+    }
+}
+
+@Composable
 private fun GalleryViewSwitch(
     current: GalleryView,
     modifier: Modifier = Modifier,
     onPick: (GalleryView) -> Unit
 ) {
-    // 宽度写死而不是由内容撑：内容撑的时候在 Column 里会算歪，落到屏幕右侧
+    // 贴底后与 Douk 栏同宽，两项各占一半，不再挤成 176dp 的小胶囊
+    val pill = RoundedCornerShape(percent = 50)
     Row(
         modifier = modifier
-            .width(232.dp)
-            .doukShadow(10.dp, RoundedCornerShape(percent = 50))
-            .clip(RoundedCornerShape(percent = 50))
-            .doukCardSurface(RoundedCornerShape(percent = 50))
+            .fillMaxWidth()
+            // 底栏的玻璃面纱 + 高光 + 描边，再压一层半透明底色：
+            // 这块卡在内容层里拿不到背景模糊，只靠 46% 面纱会太透，字发虚。
+            .doukDockLook(pill)
+            .background(
+                DoukColors.surface.copy(alpha = if (DoukColors.isDark) 0.74f else 0.80f),
+                pill
+            )
             .padding(horizontal = 6.dp, vertical = 6.dp),
         horizontalArrangement = Arrangement.spacedBy(4.dp),
         verticalAlignment = Alignment.CenterVertically
@@ -2338,24 +2601,25 @@ private fun ViewOption(
     modifier: Modifier = Modifier,
     onClick: () -> Unit
 ) {
-    Column(
+    Row(
         modifier = modifier
             .clip(RoundedCornerShape(percent = 50))
             .background(if (selected) DoukColors.accentSoft else Color.Transparent)
             .clickable(onClick = onClick)
-            .padding(vertical = 8.dp),
-        horizontalAlignment = Alignment.CenterHorizontally
+            .padding(horizontal = 12.dp, vertical = 11.dp),
+        horizontalArrangement = Arrangement.Center,
+        verticalAlignment = Alignment.CenterVertically
     ) {
         Icon(
             icon,
             contentDescription = label,
             tint = if (selected) DoukColors.accent else DoukColors.textSecondary,
-            modifier = Modifier.size(25.dp)
+            modifier = Modifier.size(18.dp)
         )
-        Spacer(modifier = Modifier.height(4.dp))
+        Spacer(modifier = Modifier.width(7.dp))
         Text(
             label,
-            fontSize = 14.sp,
+            fontSize = 13.sp,
             fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
             color = if (selected) DoukColors.textPrimary else DoukColors.textSecondary
         )

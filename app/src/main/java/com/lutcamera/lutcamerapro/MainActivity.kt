@@ -1,8 +1,11 @@
 package com.lutcamera.lutcamerapro
 
+import android.app.AlertDialog
 import android.content.Intent
 import android.graphics.Color
+import android.net.Uri
 import android.os.Bundle
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
@@ -14,9 +17,13 @@ import androidx.lifecycle.lifecycleScope
 import com.lutcamera.lutcamerapro.ui.douk.DoukRoot
 import com.lutcamera.lutcamerapro.ui.douk.SupportReminder
 import com.lutcamera.lutcamerapro.ui.douk.UpdateCenter
+import com.lutcamera.lutcamerapro.ui.douk.importResourceUris
+import com.lutcamera.lutcamerapro.ui.douk.resourceDuplicateNames
 import com.lutcamera.lutcamerapro.ui.theme.AppThemeManager
 import com.lutcamera.lutcamerapro.ui.theme.LutcameraproTheme
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import timber.log.Timber
 
 class MainActivity : ComponentActivity() {
@@ -55,6 +62,8 @@ class MainActivity : ComponentActivity() {
                 DoukRoot()
             }
         }
+        // 从文件管理器或聊天软件「分享到连镜」进来的文件，落到资源库后再提示。
+        importSharedFiles(intent)
         // 启动顺序：安装满一个月且本周期没提示过，就先弹一次赞赏提示，关掉后再检查更新；
         // 其余情况（未满一个月、本周期已提示过）直接检查更新。两个对话框不叠在一起。
         lifecycleScope.launch {
@@ -82,6 +91,67 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        importSharedFiles(intent)
+    }
+
+    /**
+     * ACTION_SEND / ACTION_SEND_MULTIPLE：把分享进来的文件直接复制进资源库。
+     * 只接收能在资源库识别的类型（NP3/NCP/NP2/LUT/ZIP），其余交给 [importResourceUris] 过滤。
+     */
+    private fun importSharedFiles(intent: Intent?) {
+        if (intent == null) return
+        if (intent.action != Intent.ACTION_SEND && intent.action != Intent.ACTION_SEND_MULTIPLE) return
+        val uris = ArrayList<Uri>()
+        if (intent.action == Intent.ACTION_SEND_MULTIPLE) {
+            intent.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM)?.let { uris.addAll(it) }
+        } else {
+            @Suppress("DEPRECATION")
+            intent.getParcelableExtra<Uri>(Intent.EXTRA_STREAM)?.let { uris.add(it) }
+        }
+        val clip = intent.clipData
+        if (uris.isEmpty() && clip != null) {
+            for (i in 0 until clip.itemCount) clip.getItemAt(i)?.uri?.let { uris.add(it) }
+        }
+        if (uris.isEmpty()) return
+        // 同一个 Intent 在 onCreate / onNewIntent 只消费一次，避免旋转或重进重复导入。
+        intent.removeExtra(Intent.EXTRA_STREAM)
+        intent.clipData = null
+        lifecycleScope.launch {
+            val duplicates = withContext(Dispatchers.IO) {
+                resourceDuplicateNames(this@MainActivity, uris)
+            }
+            fun doImport() {
+                lifecycleScope.launch {
+                    val result = withContext(Dispatchers.IO) {
+                        importResourceUris(this@MainActivity, uris)
+                    }
+                    val text = buildString {
+                        append("已导入资源库：${result.imported} 个")
+                        if (result.filtered > 0) append("，跳过 ${result.filtered} 个不支持的文件")
+                        if (result.failed > 0) append("，${result.failed} 个读取失败")
+                        if (result.flexible > 0) append("；其中 ${result.flexible} 个灵活颜色只能部分写入机身")
+                    }
+                    Toast.makeText(this@MainActivity, text, Toast.LENGTH_LONG).show()
+                    Timber.i("MainActivity share import: %s", text)
+                }
+            }
+            if (duplicates.isEmpty()) {
+                doImport()
+            } else {
+                // 分享进来的文件名和资源库里的重了：先问一句，确认后保留两份、不覆盖。
+                val preview = duplicates.take(3).joinToString("、")
+                val more = if (duplicates.size > 3) " 等 ${duplicates.size} 个" else ""
+                AlertDialog.Builder(this@MainActivity)
+                    .setTitle("资源库已有同名文件")
+                    .setMessage(
+                        "发现同名文件：$preview$more。\n\n" +
+                            "继续导入会保留两份：旧文件原样不动，新文件自动编号。"
+                    )
+                    .setPositiveButton("继续导入") { _, _ -> doImport() }
+                    .setNegativeButton("取消", null)
+                    .show()
+            }
+        }
     }
 
 

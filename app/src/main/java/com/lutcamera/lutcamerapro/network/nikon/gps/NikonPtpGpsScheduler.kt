@@ -33,7 +33,8 @@ import kotlin.math.roundToInt
  * 与蓝牙 GPS 独立：只在 PTP 会话建立后启动。GPS 写入按位移调间隔：
  * 移动超过 30 米时 60 秒一包，静止时按推送间隔（1–60 分钟）；校时从每包拆出，
  * 连接后一次、之后每 30 分钟一次。0x2019 按 60/120/300 秒退避，
- * 0x201D 及永久错误直接暂停，连接切换时取消在途任务。
+ * GPS 写入的 0x201D 及永久错误直接暂停；校时被拒只记录返回码，不阻断 GPS。
+ * 连接切换时取消在途任务。
  */
 class NikonPtpGpsScheduler(
     private val client: NikonPtpClient,
@@ -87,7 +88,13 @@ class NikonPtpGpsScheduler(
     }
 
     fun setIntervalMinutes(minutes: Int) {
-        intervalMinutes = minutes.coerceIn(1, 60)
+        val next = minutes.coerceIn(1, 60)
+        if (intervalMinutes == next) return
+        intervalMinutes = next
+        // 正在等旧的 interval 时直接重排；正在写 PTP 就不打断，写完会按新值计算下一跳。
+        if (enabled && !paused && client.isConnected.value && !sendMutex.isLocked) {
+            startLoop(next * 60_000L)
+        }
     }
 
     /** 是否允许校时：连接后一次，之后每 30 分钟一次；不再跟每包 GPS 绑定。 */
@@ -155,12 +162,14 @@ class NikonPtpGpsScheduler(
         startNow()
     }
 
-    private fun startNow() {
+    private fun startNow() = startLoop(0L)
+
+    private fun startLoop(initialDelayMs: Long) {
         sessionEpoch += 1
         loop?.cancel()
         paused = false
         failures = 0
-        nextDelayMs = 0L
+        nextDelayMs = initialDelayMs.coerceAtLeast(0L)
         loop = scope.launch {
             val loopEpoch = sessionEpoch
             while (isActive && enabled && !paused && client.isConnected.value && loopEpoch == sessionEpoch) {
@@ -239,7 +248,8 @@ class NikonPtpGpsScheduler(
                 epochMillis = location.time.takeIf { it > 0 } ?: now,
                 syncClock = clockDue
             )
-            if (outcome.clockCode == 0x2001) lastClockSyncAt = now
+            // 只要本次尝试过校时就记节拍：被相机拒绝也等 30 分钟再试，避免每包 GPS 都撞一次。
+            if (clockDue) lastClockSyncAt = now
             if (epochAtStart != sessionEpoch) return@withLock false
             if (!outcome.isOk) {
                 fail(gpsFailureMessage(outcome.writeCode), outcome.writeCode)

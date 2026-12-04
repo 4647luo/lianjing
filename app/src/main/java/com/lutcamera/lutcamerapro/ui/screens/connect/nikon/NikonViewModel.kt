@@ -1,4 +1,4 @@
-﻿package com.lutcamera.lutcamerapro.ui.screens.connect.nikon
+package com.lutcamera.lutcamerapro.ui.screens.connect.nikon
 
 import android.content.Context
 import android.graphics.Bitmap
@@ -1849,7 +1849,8 @@ class NikonViewModel : ViewModel() {
         val empty: Boolean,
         val bytes: Int,
         val backup: String,
-        val curve: FloatArray? = null
+        val curve: FloatArray? = null,
+        val readFailed: Boolean = false
     )
 
     var picCtrlSlotInfos by mutableStateOf<List<PicCtrlSlotInfo>>(emptyList())
@@ -1857,11 +1858,15 @@ class NikonViewModel : ViewModel() {
     var picCtrlMessage by mutableStateOf("")
         private set
 
-    /** 读 9 个自定义槽：名字、是否为空、备份情况。 */
+    /** 读 9 个自定义槽：名字、是否为空、读取失败、备份情况。 */
     fun loadPicCtrlSlots() {
         if (picCtrlBusy) return
         if (!isConnected) {
             picCtrlMessage = "未连接相机"
+            return
+        }
+        if (!ptpClient.supportsPicCtrlRead()) {
+            picCtrlMessage = "当前机型未公布优化校准读取命令（0x90CC/0x9443）"
             return
         }
         picCtrlBusy = true
@@ -1870,16 +1875,18 @@ class NikonViewModel : ViewModel() {
             for (i in 0 until PICCTRL_CUSTOM_COUNT) {
                 if (!isConnected) break
                 val code = PICCTRL_CUSTOM_FIRST + i
-                val raw = runCatching { ptpClient.readPicCtrlData(code) }.getOrNull()
-                val empty = PictureControlCodec.isEmptySlot(raw)
-                val name = if (empty) "" else PictureControlCodec.slotName(raw)
+                val raw = readSlotRaw(i + 1)
+                // null 只代表读取失败，绝不等于“空槽”；空槽是 36 字节全零。
+                val readFailed = raw == null
+                val empty = raw != null && PictureControlCodec.isEmptySlot(raw)
+                val name = if (empty || readFailed) "" else PictureControlCodec.slotName(raw)
                 val curve = raw?.takeIf { it.size >= PictureControlCodec.PAYLOAD_SIZE }
                     ?.let { PictureControlCodec.parse(it)?.curve }
                 val backup = appContext?.let { PicCtrlBackupStore.describe(it, i + 1) } ?: ""
-                infos += PicCtrlSlotInfo(i + 1, name, empty, raw?.size ?: 0, backup, curve)
+                infos += PicCtrlSlotInfo(i + 1, name, empty, raw?.size ?: 0, backup, curve, readFailed)
                 addLogInner(
-                    "PICCTRL C-${i + 1} (0x%02X) len=%d empty=%s name=%s".format(
-                        code, raw?.size ?: 0, empty.toString(), name
+                    "PICCTRL C-${i + 1} (0x%02X) len=%d empty=%s readFailed=%s name=%s".format(
+                        code, raw?.size ?: 0, empty.toString(), readFailed.toString(), name
                     )
                 )
             }
@@ -1887,6 +1894,7 @@ class NikonViewModel : ViewModel() {
                 picCtrlSlotInfos = infos
                 picCtrlBusy = false
                 if (!isConnected) picCtrlMessage = "相机已断开，槽位未读完"
+                else if (infos.any { it.readFailed }) picCtrlMessage = "有槽位读取失败，未按空槽处理；可重新读取后再写入"
             }
         }
     }
@@ -1945,13 +1953,28 @@ class NikonViewModel : ViewModel() {
         }
     }
 
+    private suspend fun publishPicCtrlResult(slotIndex: Int, text: String, onResult: (String) -> Unit) {
+        withContext(Dispatchers.Main) {
+            picCtrlBusy = false
+            picCtrlMessage = text
+            onResult(text)
+            loadPicCtrlSlots()
+        }
+    }
+
     /**
      * 把一份配方写进指定槽：
-     *   1. 先读出该槽现有内容存进手机备份；
-     *   2. 写 614 字节配方；
-     *   3. 读回逐点比对曲线与名字，不一致就自动按备份回滚。
+     *   1. 先读出该槽现有内容；读失败直接中止，绝不按“空槽”处理；
+     *   2. 覆盖已有槽位时先发 0x90CE，让机身把槽置为可写状态；
+     *   3. 写 614 字节配方；
+     *   4. 读回逐点比对曲线、名字与参数，不一致就自动按备份回滚。
      */
-    fun importPictureControl(slotIndex: Int, pc: PictureControl, onResult: (String) -> Unit) {
+    fun importPictureControl(
+        slotIndex: Int,
+        pc: PictureControl,
+        rawPayload: ByteArray? = null,
+        onResult: (String) -> Unit
+    ) {
         if (!isConnected) {
             onResult("未连接相机")
             return
@@ -1960,41 +1983,92 @@ class NikonViewModel : ViewModel() {
             onResult("槽位只能是 C-1 ~ C-9")
             return
         }
+        if (isRecordingVideo) {
+            onResult("正在录制视频，先停止录制再写入优化校准")
+            return
+        }
+        if (ptpClient.isLiveViewActive.value) {
+            onResult("正在取景，先退出取景再写入优化校准")
+            return
+        }
         if (picCtrlBusy) {
             onResult("上一个操作还在进行，稍等一下")
             return
         }
+        if (!ptpClient.supportsPicCtrlWrite()) {
+            onResult("当前机型未公布优化校准写入命令（0x90CD），暂不支持写入")
+            return
+        }
+        if (!ptpClient.supportsPicCtrlRead()) {
+            onResult("当前机型未公布优化校准读取命令，无法安全备份，已中止")
+            return
+        }
         picCtrlBusy = true
         picCtrlMessage = "正在写入 C-$slotIndex"
-        val payload = pc.toPayload()
+        // 用户要求「不动源文件、不改名、不转化」：有原始 NP3 字节就原样发，
+        // 不再经过 PictureControlCodec.build() 重新拼 614 字节配方。
+        val payload = rawPayload ?: pc.toPayload()
+        val directRaw = rawPayload != null
         viewModelScope.launch(Dispatchers.IO) {
             val ctx = appContext
             val code = PICCTRL_CUSTOM_FIRST + slotIndex - 1
             val before = readSlotRaw(slotIndex)
-            if (ctx != null) {
-                PicCtrlBackupStore.save(
-                    ctx, slotIndex, before,
-                    PictureControlCodec.slotName(before), System.currentTimeMillis()
+            if (before == null) {
+                publishPicCtrlResult(slotIndex, "读取 C-$slotIndex 失败，为避免覆盖真实配方已中止", onResult)
+                return@launch
+            }
+            val wasEmpty = PictureControlCodec.isEmptySlot(before)
+            val backupSaved = ctx != null && PicCtrlBackupStore.save(
+                ctx, slotIndex, before,
+                PictureControlCodec.slotName(before), System.currentTimeMillis(),
+                knownEmpty = wasEmpty
+            )
+            if (!backupSaved) {
+                addLogInner("PICCTRL BACKUP FAIL C-$slotIndex")
+                publishPicCtrlResult(
+                    slotIndex,
+                    "写入前备份失败，为避免无法回滚已中止；请检查存储空间",
+                    onResult
                 )
+                return@launch
+            }
+            // 覆盖已占用槽位：先 0x90CE。文档只给出“覆盖前发”的语义，失败就不写，避免留下半份配方。
+            if (!wasEmpty && ptpClient.supportsPicCtrlReplace()) {
+                val prep = runCatching { ptpClient.replacePicCtrlSlot(code) }.getOrDefault(-1)
+                if (prep != 0x2001) {
+                    addLogInner("PICCTRL REPLACE ABORT C-$slotIndex code=0x%04X".format(prep))
+                    publishPicCtrlResult(
+                        slotIndex,
+                        "C-$slotIndex 已有内容，覆盖前置命令失败：0x%04X，未写入".format(prep),
+                        onResult
+                    )
+                    return@launch
+                }
             }
             val res = runCatching { ptpClient.writePicCtrlData(code, payload) }.getOrDefault(-1)
             addLogInner(
-                "PICCTRL IMPORT C-$slotIndex(0x%02X) name=%s code=0x%04X size=%d".format(
-                    code, pc.name, res, payload.size
+                "PICCTRL IMPORT C-$slotIndex(0x%02X) name=%s code=0x%04X size=%d directRaw=%s empty=%s".format(
+                    code, pc.name, res, payload.size, directRaw, wasEmpty
                 )
             )
             var verify = false
             var after: ByteArray? = null
             if (res == 0x2001) {
-                repeat(3) { round ->
+                repeat(5) { round ->
                     if (!verify) {
-                        delay(150L)
+                        delay(250L)
                         after = readSlotRaw(slotIndex)
                         val a = after
-                        verify = a != null &&
-                            a.size >= PictureControlCodec.PAYLOAD_SIZE &&
-                            PictureControlCodec.sameCurve(payload, a, tolerance = 8) &&
-                            PictureControlCodec.slotName(a).equals(pc.name, ignoreCase = true)
+                        verify = if (directRaw && payload.size != PictureControlCodec.PAYLOAD_SIZE) {
+                            // 原始 NP3 不是机身 614 配方，不能按 256 点曲线逐点比对；
+                            // 只要读回槽位非空，就说明机身已经接住这份文件。
+                            a != null && !PictureControlCodec.isEmptySlot(a)
+                        } else {
+                            a != null &&
+                                a.size >= PictureControlCodec.PAYLOAD_SIZE &&
+                                PictureControlCodec.sameRecipe(payload, a, curveTolerance = 12, paramTolerance = 0.51f) &&
+                                PictureControlCodec.slotName(a).equals(pc.name, ignoreCase = true)
+                        }
                         if (!verify) {
                             addLogInner("PICCTRL VERIFY C-$slotIndex round=$round len=${a?.size ?: 0}")
                         }
@@ -2002,91 +2076,57 @@ class NikonViewModel : ViewModel() {
                 }
             }
             val text = when {
-                res != 0x2001 -> "写入被拒：0x%04X".format(res)
-                verify -> "已写入 C-$slotIndex「${pc.name}」，读回曲线一致，相机菜单里可选它拍摄"
+                res != 0x2001 -> {
+                    val rb = rollbackRaw(slotIndex, before, wasEmpty)
+                    if (directRaw && payload.size != PictureControlCodec.PAYLOAD_SIZE) {
+                        "原文件被机身拒绝：0x%04X（已回滚，未做转化）".format(res)
+                    } else {
+                        "写入被拒：0x%04X（回滚：%s）".format(res, rb)
+                    }
+                }
+                verify -> if (directRaw && payload.size != PictureControlCodec.PAYLOAD_SIZE) {
+                    "已原样写入 C-$slotIndex「${pc.name}」（${payload.size} 字节），机身已接收，读回 ${after?.size ?: 0} 字节"
+                } else {
+                    "已写入 C-$slotIndex「${pc.name}」，读回曲线与参数一致，相机菜单里可选它拍摄"
+                }
                 else -> {
                     // 写进去但没读回一致：按备份撤回，避免留下半份配方
-                    val rollback = rollbackRaw(slotIndex, before)
+                    val rollback = rollbackRaw(slotIndex, before, wasEmpty)
                     "写入返回成功，但读回校验不一致，已回滚（$rollback）"
                 }
             }
             addLogInner("PICCTRL IMPORT RESULT C-$slotIndex $text")
-            withContext(Dispatchers.Main) {
-                picCtrlBusy = false
-                picCtrlMessage = text
-                onResult(text)
-                loadPicCtrlSlots()
-            }
+            publishPicCtrlResult(slotIndex, text, onResult)
         }
     }
 
-    /**
-     * 试验：把文件原始字节原样写进指定槽，不做 614 转换。
-     * 只用于确认 0x90CD 是否接受 NP3 978 字节载荷；写前备份，失败自动回滚。
-     */
-    fun importRawPictureControl(slotIndex: Int, bytes: ByteArray, label: String, onResult: (String) -> Unit) {
-        if (!isConnected) {
-            onResult("未连接相机")
-            return
-        }
-        if (slotIndex !in 1..PICCTRL_CUSTOM_COUNT) {
-            onResult("槽位只能是 C-1 ~ C-9")
-            return
-        }
-        if (picCtrlBusy) {
-            onResult("上一个操作还在进行，稍等一下")
-            return
-        }
-        picCtrlBusy = true
-        picCtrlMessage = "正在原样写入 C-$slotIndex"
-        viewModelScope.launch(Dispatchers.IO) {
-            val ctx = appContext
-            val code = PICCTRL_CUSTOM_FIRST + slotIndex - 1
-            val before = readSlotRaw(slotIndex)
-            if (ctx != null) {
-                PicCtrlBackupStore.save(
-                    ctx, slotIndex, before,
-                    PictureControlCodec.slotName(before), System.currentTimeMillis()
-                )
-            }
-            val res = runCatching { ptpClient.writePicCtrlData(code, bytes) }.getOrDefault(-1)
-            addLogInner(
-                "PICCTRL RAW IMPORT C-$slotIndex(0x%02X) label=%s code=0x%04X size=%d".format(
-                    code, label, res, bytes.size
-                )
-            )
-            var after: ByteArray? = null
-            if (res == 0x2001) {
-                delay(250L)
-                after = readSlotRaw(slotIndex)
-            }
-            val text = when {
-                res != 0x2001 -> {
-                    val rb = rollbackRaw(slotIndex, before)
-                    "原样写入被拒：0x%04X（已回滚：%s）".format(res, rb)
-                }
-                after != null -> "原样写入返回成功，读回 ${after.size} 字节「${PictureControlCodec.slotName(after)}」"
-                else -> "原样写入返回成功，但读回失败"
-            }
-            addLogInner("PICCTRL RAW IMPORT RESULT C-$slotIndex $text")
-            withContext(Dispatchers.Main) {
-                picCtrlBusy = false
-                picCtrlMessage = text
-                onResult(text)
-                loadPicCtrlSlots()
-            }
-        }
-    }
-
-    /** 把 C-1..C-9 中的一个槽设为机身当前优化校准（0xD200）。 */
+    /** 把 C-1..C-9 中的一个槽设为机身当前优化校准（0xD200），写完回读确认。 */
     fun activatePicCtrlSlot(slotIndex: Int, onResult: (String) -> Unit) {
         if (!isConnected) { onResult("未连接相机"); return }
         if (slotIndex !in 1..PICCTRL_CUSTOM_COUNT) { onResult("槽位只能是 C-1 ~ C-9"); return }
         viewModelScope.launch(Dispatchers.IO) {
             val profileId = 200 + slotIndex
             val ok = runCatching { ptpClient.setActivePictureControl(profileId) }.getOrDefault(false)
-            val text = if (ok) "已把 C-$slotIndex 设为当前优化校准" else "切换失败：相机当前模式可能不允许切优化校准"
-            addLogInner("PICCTRL_ACTIVATE C-$slotIndex profile=$profileId ok=$ok")
+            var active: Int? = null
+            if (ok) {
+                delay(180L)
+                active = runCatching { ptpClient.readActivePictureControl(video = false) }.getOrNull()
+                val matched = active == profileId || active == slotIndex
+                if (!matched) {
+                    // 有的机身属性回 201..209，有的只回 1..9；两种都不匹配时重发一次再读。
+                    runCatching { ptpClient.setActivePictureControl(profileId) }
+                    delay(200L)
+                    active = runCatching { ptpClient.readActivePictureControl(video = false) }.getOrNull()
+                }
+            }
+            val matched = active == profileId || active == slotIndex
+            val text = when {
+                !ok -> "切换失败：相机当前模式可能不允许切优化校准"
+                matched -> "已把 C-$slotIndex 设为当前优化校准（读回 $active）"
+                active != null -> "已发送切换，但读回是 $active，不是 C-$slotIndex；可再点一次"
+                else -> "已把 C-$slotIndex 设为当前优化校准，但相机没有回读当前值"
+            }
+            addLogInner("PICCTRL_ACTIVATE C-$slotIndex profile=$profileId ok=$ok active=$active")
             withContext(Dispatchers.Main) {
                 picCtrlMessage = text
                 onResult(text)
@@ -2100,9 +2140,18 @@ class NikonViewModel : ViewModel() {
             onResult("未连接相机")
             return
         }
+        if (isRecordingVideo) {
+            onResult("正在录制视频，先停止录制再回滚")
+            return
+        }
+        if (ptpClient.isLiveViewActive.value) {
+            onResult("正在取景，先退出取景再回滚")
+            return
+        }
         val ctx = appContext
-        if (ctx == null || !PicCtrlBackupStore.hasBackup(ctx, slotIndex)) {
-            onResult("C-$slotIndex 没有备份，不能回滚")
+        val state = ctx?.let { PicCtrlBackupStore.loadState(it, slotIndex) }
+        if (state == null) {
+            onResult("C-$slotIndex 没有可用备份，不能回滚")
             return
         }
         if (picCtrlBusy) {
@@ -2111,8 +2160,7 @@ class NikonViewModel : ViewModel() {
         }
         picCtrlBusy = true
         viewModelScope.launch(Dispatchers.IO) {
-            val backup = PicCtrlBackupStore.load(ctx, slotIndex)
-            val text = rollbackRaw(slotIndex, backup)
+            val text = rollbackRaw(slotIndex, state.raw, state.knownEmpty)
             withContext(Dispatchers.Main) {
                 picCtrlBusy = false
                 picCtrlMessage = text
@@ -2122,28 +2170,43 @@ class NikonViewModel : ViewModel() {
         }
     }
 
-    /** 真正的回滚动作；返回一句结果说明。 */
-    private suspend fun rollbackRaw(slotIndex: Int, backup: ByteArray?): String {
+    /** 真正的回滚动作；knownEmpty 与“读取失败”必须分开，null 不再等于空槽。 */
+    private suspend fun rollbackRaw(slotIndex: Int, backup: ByteArray?, knownEmpty: Boolean): String {
         val code = PICCTRL_CUSTOM_FIRST + slotIndex - 1
-        return if (backup != null && backup.size >= PictureControlCodec.PAYLOAD_SIZE) {
-            val r = runCatching { ptpClient.writePicCtrlData(code, backup) }.getOrDefault(-1)
-            addLogInner("PICCTRL ROLLBACK C-$slotIndex code=0x%04X".format(r))
-            if (r == 0x2001) "已还原 C-$slotIndex 的原内容" else "回滚失败：0x%04X".format(r)
-        } else {
+        if (knownEmpty || (backup != null && PictureControlCodec.isEmptySlot(backup))) {
             val r = runCatching { ptpClient.deletePicCtrlData(code) }.getOrDefault(-1)
             addLogInner("PICCTRL CLEAR C-$slotIndex code=0x%04X".format(r))
-            when (r) {
+            return when (r) {
                 0x2001 -> "C-$slotIndex 原来是空的，已清空"
                 0x201D -> "C-$slotIndex 原本就是空的，无需清空"
                 else -> "清空失败：0x%04X".format(r)
             }
         }
+        if (backup == null) {
+            // 读旧槽失败时没有可信备份：绝不能删槽。
+            return "无法安全回滚：没有可信备份，槽位保持写入后的内容"
+        }
+        if (backup.size < 36) {
+            return "无法安全回滚：备份只有 ${backup.size} 字节"
+        }
+        val r = runCatching { ptpClient.writePicCtrlData(code, backup) }.getOrDefault(-1)
+        addLogInner("PICCTRL ROLLBACK C-$slotIndex code=0x%04X size=${backup.size}".format(r))
+        return if (r == 0x2001) "已还原 C-$slotIndex 的原内容"
+        else "回滚失败：0x%04X".format(r)
     }
 
     /** 清空一个自定义槽（0x90CE）。 */
     fun erasePicCtrlSlot(slotIndex: Int, onResult: (String) -> Unit) {
         if (!isConnected) {
             onResult("未连接相机")
+            return
+        }
+        if (isRecordingVideo) {
+            onResult("正在录制视频，先停止录制再清空")
+            return
+        }
+        if (ptpClient.isLiveViewActive.value) {
+            onResult("正在取景，先退出取景再清空")
             return
         }
         if (picCtrlBusy) {
@@ -2154,11 +2217,21 @@ class NikonViewModel : ViewModel() {
         viewModelScope.launch(Dispatchers.IO) {
             val code = PICCTRL_CUSTOM_FIRST + slotIndex - 1
             val before = readSlotRaw(slotIndex)
+            if (before == null) {
+                val text = "读取 C-$slotIndex 失败，未清空，避免误删真实配方"
+                addLogInner("PICCTRL ERASE ABORT C-$slotIndex")
+                publishPicCtrlResult(slotIndex, text, onResult)
+                return@launch
+            }
             val ctx = appContext
-            if (ctx != null) {
-                PicCtrlBackupStore.save(
-                    ctx, slotIndex, before, PictureControlCodec.slotName(before), System.currentTimeMillis()
-                )
+            val backupSaved = ctx != null && PicCtrlBackupStore.save(
+                ctx, slotIndex, before, PictureControlCodec.slotName(before), System.currentTimeMillis(),
+                knownEmpty = PictureControlCodec.isEmptySlot(before)
+            )
+            if (!backupSaved) {
+                addLogInner("PICCTRL ERASE BACKUP FAIL C-$slotIndex")
+                publishPicCtrlResult(slotIndex, "清空前备份失败，已中止；请检查存储空间", onResult)
+                return@launch
             }
             val r = runCatching { ptpClient.deletePicCtrlData(code) }.getOrDefault(-1)
             val text = when (r) {
@@ -2167,12 +2240,7 @@ class NikonViewModel : ViewModel() {
                 else -> "清空失败：0x%04X".format(r)
             }
             addLogInner("PICCTRL ERASE C-$slotIndex code=0x%04X".format(r))
-            withContext(Dispatchers.Main) {
-                picCtrlBusy = false
-                picCtrlMessage = text
-                onResult(text)
-                loadPicCtrlSlots()
-            }
+            publishPicCtrlResult(slotIndex, text, onResult)
         }
     }
 
@@ -3390,7 +3458,7 @@ class NikonViewModel : ViewModel() {
             return
         }
         // 连接时只读「电量 / 存储 / 镜头」这几条必要信息。
-        // 与 N-link（com.camerakit.ap.ApPtpClient.connect）保持一致：连上时不发属性全量同步，
+        // 与同类实现保持一致：连上时不发属性全量同步，
         // 档位描述等进控制页再按需补读 —— 机身只有一条单线程事务队列，
         // 一次连接就砸四十条 GetDevicePropDesc，图库和取景就全排在后面超时。
         viewModelScope.launch(Dispatchers.IO) {

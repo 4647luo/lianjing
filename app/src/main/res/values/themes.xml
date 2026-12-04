@@ -13,4 +13,18 @@
         <item name="android:enforceStatusBarContrast">false</item>
         <item name="android:enforceNavigationBarContrast">false</item>
     </style>
+
+    <!-- 对话框窗口级退场：Compose 的 Dialog 是独立 Window，父级状态一改就直接 remove，
+         内容里的 AnimatedVisibility 来不及播退场。把动画挂到 Window 上，取消/确认/返回
+         三种关闭方式都会有一段短促的淡出 + 轻微收缩，浅色遮罩不会硬切。 -->
+    <style name="DoukDialogWindowAnimation" parent="@android:style/Animation.Dialog">
+        <item name="android:windowEnterAnimation">@anim/douk_dialog_in</item>
+        <item name="android:windowExitAnimation">@anim/douk_dialog_out</item>
+    </style>
+
+    <!-- 底部面板：淡出并轻微下移，避免整块面板和遮罩一起瞬间消失。 -->
+    <style name="DoukSheetWindowAnimation" parent="@android:style/Animation.Dialog">
+        <item name="android:windowEnterAnimation">@anim/douk_sheet_in</item>
+        <item name="android:windowExitAnimation">@anim/douk_sheet_out</item>
+    </style>
 </resources>

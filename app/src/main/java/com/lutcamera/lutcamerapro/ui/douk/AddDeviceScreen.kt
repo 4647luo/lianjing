@@ -683,7 +683,7 @@ fun AddDeviceScreen(
     }
 
     if (showHint) {
-        AlertDialog(
+        DoukAlertDialog(
             onDismissRequest = { showHint = false },
             title = {
                 Text("连接教程", style = DoukType.title, color = DoukColors.textPrimary)

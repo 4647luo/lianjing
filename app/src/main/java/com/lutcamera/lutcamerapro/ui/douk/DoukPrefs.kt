@@ -187,10 +187,25 @@ object DoukPrefs {
     var downloadVideoSize: String
         get() = str("download_video_size", "原视频")
         set(v) = putStr("download_video_size", v)
-    /** 「保存到」时从机身取哪些文件：JPG / RAW / JPG + RAW / 全部格式 */
+    /**
+     * 「保存到」时从机身取哪些文件。
+     * 尼康的 JPG/HEIF + RAW 已经是机身能出的全部格式，所以不再单独提供「全部格式」。
+     * 旧版本存过 "JPG" / "JPG + RAW" / "全部格式"，这里读出来统一映射到新写法。
+     */
     var saveFormat: String
-        get() = str("save_format", "JPG + RAW")
+        get() = str("save_format", "JPG/HEIF + RAW")
         set(v) = putStr("save_format", v)
+
+    val saveFormatOptions: List<String>
+        get() = listOf("JPG/HEIF", "RAW", "JPG/HEIF + RAW")
+
+    /** 把旧值收敛成新的三选一，界面上永远显示新写法。 */
+    val normalizedSaveFormat: String
+        get() = when (saveFormat) {
+            "JPG", "JPG/HEIF" -> "JPG/HEIF"
+            "RAW" -> "RAW"
+            else -> "JPG/HEIF + RAW"
+        }
     /** 图片编辑器导出格式：JPG / PNG（WebP 已按用户要求去掉） */
     var editorFormat: String
         get() = str("editor_format", "JPG").let { if (it == "WebP" || it == "WEBP") "JPG" else it }
@@ -293,6 +308,16 @@ object DoukPrefs {
     var wifiKeepAwake: Boolean
         get() = flag("wifi_keep_awake", false)
         set(v) = putFlag("wifi_keep_awake", v)
+
+    /**
+     * 设备页「省电模式」。
+     * 默认开：保持 60 秒空闲心跳、Wi‑Fi 锁用 FULL，连上后少耗电。
+     * 关掉后性能优先：会话期间直接拿 LOW_LATENCY 锁、心跳缩短到 15 秒，
+     * 连接/重连和监看响应更快，代价是手机耗电高一点。
+     */
+    var powerSaveMode: Boolean
+        get() = flag("power_save_mode", true)
+        set(v) = putFlag("power_save_mode", v)
 
     /**
      * 进入监视时是否直接接管相机（0x9435/0x90C2）。
@@ -529,30 +554,44 @@ object DoukPrefs {
     }
 
     /**
-     * 适用范围：通用 / 图片 / 视频。
-     * 默认猜测：文件名带 Log / 还原 / Rec709 的当作视频还原 LUT；尼康 Picture Control 当图片滤镜；
-     * 其余当通用。用户可以在资源页随时改。
+     * 适用范围：滤镜固定只用于图片；LUT 可用于图片和视频。
+     * 不再读取用户手选的三档值，避免历史偏好让滤镜出现在视频里。
      */
-    fun resourceUse(fileName: String): String {
-        val saved = str("res_use_$fileName", "")
-        if (saved.isNotEmpty()) return saved
-        val lower = fileName.lowercase()
-        val looksLog = listOf("log", "n-log", "nlog", "slog", "v-log", "还原", "rec709", "rec.709", "hlg")
-            .any { lower.contains(it) }
-        if (looksLog) return "视频"
-        if (resourceKind(fileName) == "滤镜") return "图片"
-        return "通用"
-    }
+    fun resourceUse(fileName: String): String =
+        if (resourceKind(fileName) == "滤镜") "图片" else "通用"
 
     fun setResourceUse(fileName: String, use: String) {
         putStr("res_use_$fileName", use)
     }
 
-    /** 导入滤镜的分类：文件名为 key，默认「未分类」；内置滤镜固定「自带」。 */
-    fun filterCategory(fileName: String): String = str("filter_cat_$fileName", "未分类")
+    /** 导入滤镜的分类：尼康校准默认「尼康」，其他默认「未分类」；内置滤镜固定「自带」。 */
+    fun filterCategory(fileName: String): String {
+        val saved = str("filter_cat_$fileName", "")
+        if (saved.isNotEmpty()) return saved
+        val ext = fileName.substringAfterLast('.', "").lowercase()
+        return if (ext in setOf("np3", "ncp", "np2")) "尼康" else "未分类"
+    }
 
     fun setFilterCategory(fileName: String, category: String) {
         putStr("filter_cat_$fileName", category)
+    }
+
+    /**
+     * 资源文件改名后，把它名下的分类 / 适用范围 / 资源类型一起搬到新文件名。
+     * 这些偏好都以「文件名」为 key，不迁移的话改名后会被当成新文件重置。
+     */
+    fun renameResourceMetadata(oldName: String, newName: String) {
+        ensure()
+        val editor = sp.edit()
+        listOf("res_kind_", "res_use_", "filter_cat_").forEach { prefix ->
+            val oldKey = prefix + oldName
+            val value = sp.getString(oldKey, null)
+            if (value != null) {
+                editor.putString(prefix + newName, value)
+                editor.remove(oldKey)
+            }
+        }
+        editor.apply()
     }
 
     /** 所有已写入的滤镜分类，用于预设导出。 */

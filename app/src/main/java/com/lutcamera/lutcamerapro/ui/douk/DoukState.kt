@@ -278,6 +278,24 @@ class DoukState(
     /** 设备页蓝牙分支是否显示 GPS 卡片 / 遥控卡片，由设置-蓝牙控制 */
     var showBleGpsCard by mutableStateOf(true)
     var showBleRemoteCard by mutableStateOf(true)
+    /** 设备页省电模式；关掉后连接/重连按性能优先跑。 */
+    var powerSaveMode by mutableStateOf(DoukPrefs.powerSaveMode)
+        private set
+
+    fun updatePowerSaveMode(enabled: Boolean) {
+        powerSaveMode = enabled
+        DoukPrefs.powerSaveMode = enabled
+        applyWifiPowerSave()
+        lastHint = if (enabled) {
+            "已开启省电模式：空闲心跳 60 秒，Wi‑Fi 锁保持 FULL"
+        } else {
+            "已关闭省电模式：连接期间使用低延迟 Wi‑Fi，优先保证连相机速度"
+        }
+    }
+
+    init {
+        applyWifiPowerSave()
+    }
 
     // ===== 相机待配对（尼康首次连接只给最小能力集时）=====
     var pairingRequired by mutableStateOf(false)
@@ -306,9 +324,11 @@ class DoukState(
      * 完全交随机身自己的节能设置。
      */
     fun applyWifiPowerSave() {
-        // 空闲心跳放到 60 秒：以前 15 秒一次 GetDeviceInfo，相机的 Wi‑Fi 灯几乎一直在闪。
-        // 取景时心跳整段跳过（画面数据流本身就在保活），不必再补命令。
-        vm.ptpClient.keepAliveIntervalMs = 60_000L
+        // 省电模式：空闲心跳 60 秒，Wi‑Fi 锁保持 FULL。
+        // 性能模式：心跳缩到 15 秒、会话一开始就拿 LOW_LATENCY 锁，
+        // 连相机/重连不用等射频从休眠里醒过来。
+        vm.ptpClient.keepAliveIntervalMs = if (powerSaveMode) 60_000L else 15_000L
+        vm.ptpClient.setPerformanceMode(!powerSaveMode)
         vm.ptpClient.takeoverHostControl = DoukPrefs.takeoverCamera
     }
 
@@ -1217,6 +1237,12 @@ class DoukState(
     private var lastAutoConnectAttemptAt = 0L
     /** 用户主动断开后暂停自动探测，重新点连接时恢复，避免「刚断开又被自动连上」 */
     private var autoConnectPaused = false
+    /**
+     * STA 手动连接失败后的定向重连：相机加入路由器/手机热点后，15740 可能要十几秒才开，
+     * 连点几次反而把机身唯一的会话槽占满。这里由一次点击接管最多 ~45 秒，
+     * 按固定节拍重试，并避免和后台自动扫描重复握手。
+     */
+    private var staRecoveryJob: Job? = null
 
     fun startAutoConnectLoop(context: Context) {
         if (autoConnectJob != null) return
@@ -1342,13 +1368,15 @@ class DoukState(
                 if (connected) {
                     // 成功连上后清掉自动连接冷却，短时间掉线可以立刻重试，而不是干等 30 秒。
                     lastAutoConnectAttemptAt = 0L
+                    cancelStaRecovery()
                     ble.stopScan()
                     lanScanning = false
                     // 之前探端口失败留下的「连接失败」提示不能一直挂着：
                     // STA 下相机重新入网后端口晚几秒才开，App 稍后自动连上了，界面却还写着失败。
                     if (!wasConnected) {
                         val stale = lastHint.startsWith("连接失败") || lastHint.startsWith("暂时没连上") ||
-                            lastHint.startsWith("还没连上")
+                            lastHint.startsWith("还没连上") || lastHint.startsWith("STA 已连上 Wi-Fi") ||
+                            lastHint.startsWith("已连到相机端口")
                         if (stale) {
                             val name = vm.cameraModel.takeIf { it.isNotBlank() && it != "相机未上报" } ?: "相机"
                             lastHint = "已连接：$name"
@@ -1483,6 +1511,8 @@ class DoukState(
         if (connectMode == ConnectMode.USB_PTP || connectMode == ConnectMode.BLUETOOTH) return
         if (ble.phase.value == com.lutcamera.lutcamerapro.network.nikon.ble.BleGpsClient.Phase.READY) return
         if (isConnected || isConnecting) return
+        // 手动点击后的 STA 定向重连正在跑，不要再让自动扫描插一条握手进来。
+        if (staRecoveryJob?.isActive == true) return
         // 事件通道抖动会让 UI 的 isConnected 短暂变 false，但 PTP 会话其实还活着。
         // 这时再连一次会顶掉旧会话，旧会话报断线，界面就来回横跳——以真实会话为准。
         if (vm.ptpClient.hasConnection) return
@@ -1526,6 +1556,7 @@ class DoukState(
     fun stopAutoConnectLoop() {
         autoConnectJob?.cancel()
         autoConnectJob = null
+        cancelStaRecovery()
         autoReconnectObserver?.cancel()
         autoReconnectObserver = null
         galleryPreloadObserver?.cancel()
@@ -1678,6 +1709,73 @@ class DoukState(
             .edit().putString(PREF_LAST_AP_IP, ip).apply()
     }
 
+    private fun cancelStaRecovery() {
+        staRecoveryJob?.cancel()
+        staRecoveryJob = null
+    }
+
+    /**
+     * STA 手动点击后的定向重连：只针对同一个目标地址反复做 PTP 握手，
+     * 不再每次点击都重新探测 15740 / 扫 /24。相机刚从「加入网络」切到传输服务时，
+     * 端口晚十几秒才开，这里按 3.5 秒节拍等它，最多 45 秒。
+     */
+    private fun startStaRecovery(context: Context, target: String) {
+        if (connectMode != ConnectMode.WIFI_STA || detectedWifiRole == ConnectMode.WIFI_AP) return
+        if (!CameraLanProbe.isValidIpv4(target)) return
+        if (staRecoveryJob?.isActive == true) return
+        staRecoveryJob = ioScope.launch {
+            val deadline = System.currentTimeMillis() + 45_000L
+            var attempt = 0
+            var activeTarget = target
+            while (isActive && System.currentTimeMillis() < deadline) {
+                delay(if (attempt == 0) 2_500L else 3_500L)
+                if (isConnected) break
+                // 上一轮握手还在等机身确认 / 会话槽还没释放，不要顶掉它。
+                if (isConnecting || vm.ptpClient.hasConnection) continue
+                attempt++
+                // 第 4 次仍没起来时，扫一次同网段：相机重新入网可能被 DHCP 换了地址。
+                if (attempt == 4) {
+                    val hits = CameraLanProbe.scan(
+                        context = context.applicationContext,
+                        timeoutMs = 350,
+                        preferred = listOf(activeTarget) + DoukPrefs.knownDevices().map { it.ip }
+                    )
+                    val alt = hits.firstOrNull { it.ip != activeTarget }
+                    if (alt != null) {
+                        activeTarget = alt.ip
+                        withContext(Dispatchers.Main) {
+                            lastHotIp = alt.ip
+                            lastHint = "相机地址变成 ${alt.ip}，正在改用它连接…"
+                        }
+                        DoukLog.i("Connect", "STA_RECOVERY_RELOCATE", "ip" to alt.ip)
+                    }
+                }
+                withContext(Dispatchers.Main) {
+                    lastHint = "STA 已连上 Wi-Fi，相机 ${CameraLanProbe.PTP_PORT} 端口还没开放，" +
+                        "正在自动重连（第 $attempt 次，最多 45 秒）…"
+                    DoukLog.i("Connect", "STA_RECOVERY_TRY", "target" to activeTarget, "attempt" to attempt)
+                    vm.connect(context.applicationContext, activeTarget, skipPreflight = true)
+                }
+            }
+            if (!isConnected) {
+                withContext(Dispatchers.Main) {
+                    if (isConnecting) {
+                        lastHint = "已连到相机端口，仍在等机身确认。请看一眼相机屏幕，出现连接确认时点 OK；" +
+                            "若没有提示，请确认相机「连接至智能设备」里选的是 Camera control。"
+                    } else {
+                        lastHint = "暂时没连上：相机 $activeTarget:${CameraLanProbe.PTP_PORT} 在 45 秒内仍未开放。" +
+                            "确认相机已加入同一个路由器/手机热点，并在相机菜单进入「连接至智能设备」后再点重试。"
+                    }
+                }
+                DoukLog.w("Connect", "STA_RECOVERY_TIMEOUT", "target" to activeTarget)
+            }
+        }.also { job ->
+            job.invokeOnCompletion {
+                if (staRecoveryJob === job) staRecoveryJob = null
+            }
+        }
+    }
+
     /**
      * 连接前先验证 TCP 15740 是否真的能通，再进入 PTP 握手（AP 模式跳过预检）。
      *
@@ -1698,6 +1796,8 @@ class DoukState(
         // 用户主动点连接/搜索时恢复自动探测：之前手动断开留下的暂停标记清掉。
         autoConnectPaused = false
         lastAutoConnectAttemptAt = 0L
+        // 新的手动连接接管后，停掉上一轮 STA 定向重连，避免两个循环抢同一个会话槽。
+        if (!skipPreflight) cancelStaRecovery()
         // 先按真实网关确定手机与相机的 Wi‑Fi 角色，再映射 PTP 网络模式：
         // 否则枚举默认值 WIFI_STA 会把相机热点连成「手机热点」模式。
         refreshWifiRole(context, target)
@@ -1718,12 +1818,27 @@ class DoukState(
             vm.connect(context.applicationContext, target, skipPreflight = true)
             return
         }
+        val apMode = detectedWifiRole == ConnectMode.WIFI_AP || connectMode == ConnectMode.WIFI_AP
+        // STA（相机加入路由器/手机热点）：不再先探测 15740。
+        // 尼康机身单客户端槽，探测的「建链即关」会被记成失败连接；相机刚入网时端口
+        // 本来就要十几秒才开，探一次失败反而把随后的正式握手挤掉。
+        // 手机已在同一网段时直接做 PTP 握手，失败交给下面的定向重连按节拍重试。
+        if (!apMode && connectMode == ConnectMode.WIFI_STA &&
+            CameraLanProbe.isValidIpv4(target) &&
+            CameraLanProbe.localIpForSubnet(target) != null
+        ) {
+            lastHint = "STA 已入网，直接建立 PTP/IP 会话（相机端口可能晚十几秒才开放）…"
+            DoukLog.i("Connect", "STA_DIRECT", "target" to target,
+                "note" to "跳过 15740 预探测，避免占用机身唯一连接槽")
+            vm.connect(context.applicationContext, target, skipPreflight = true)
+            startStaRecovery(context.applicationContext, target)
+            return
+        }
         lastHint = "正在验证 $target:${CameraLanProbe.PTP_PORT} …"
         DoukLog.i("Connect", "PRECHECK_BEGIN", "target" to "$target:${CameraLanProbe.PTP_PORT}", "mode" to connectMode)
         ioScope.launch {
             // 相机热点模式下机身要先把服务从「配对」切到「传输」，端口偶尔晚几秒才开；
             // 这段只在点连接时跑一次，不再靠多次串行重试把等待时间拉长。
-            val apMode = detectedWifiRole == ConnectMode.WIFI_AP || connectMode == ConnectMode.WIFI_AP
             // 只做「一次并发短探测」，不再串行重试 3 次 + 2s/4s 退避。
             // 旧实现点一下要先白等 8 秒才进握手，失败后还要再等握手超时，用户看到的就是
             // 长时间没反应。AP 模式把 target、网关、历史 IP 一起并发探一次，
@@ -1755,7 +1870,7 @@ class DoukState(
                 DoukLog.i("Connect", "AP_DIRECT", "target" to chosen,
                     "note" to "AP 模式跳过 15740 端口探测；mDNS 只做地址确认，不占连接槽")
                 // 机身回收上一会话槽要几秒：重试现在放在 PTP 传输层（NikonPtpClient 里
-                // 2 次 × 12 秒 + 3 秒间隔，和实测能连 Z6II 的 NikonLink 同参数），
+                // 2 次 × 12 秒 + 3 秒间隔，和 Z6II 实测能连上的参数一致），
                 // 这里只发一次连接、把等待窗口给足，不再在外面叠一层重试
                 // （外层重试会和内层抢同一个连接槽，日志里只剩一串「忽略重复请求」）。
                 withContext(Dispatchers.Main) {
@@ -1816,6 +1931,7 @@ class DoukState(
                     DoukLog.i("Connect", "PREFLIGHT_OK", "target" to "$useIp:${CameraLanProbe.PTP_PORT}")
                     vm.connect(context.applicationContext, useIp, skipPreflight = true)
                 }
+                startStaRecovery(context.applicationContext, useIp)
                 return@launch
             }
             // STA（家路由）下相机重新入网可能被 DHCP 换地址，才值得扫 /24；
@@ -1833,6 +1949,7 @@ class DoukState(
                         lastHint = "网段里扫到了相机 ${hit.ip}，正在用它连接…"
                         vm.connect(context.applicationContext, hit.ip, skipPreflight = true)
                     }
+                    startStaRecovery(context.applicationContext, hit.ip)
                     return@launch
                 }
             }
@@ -1862,6 +1979,8 @@ class DoukState(
                 }
                 lastHint = "$base\n${generation.hint}"
             }
+            // 手机已经在相机网段、只是 15740 没开：交给定向重连等它，不要让用户反复点。
+            if (!apMode && onCameraNet != null) startStaRecovery(context.applicationContext, target)
         }
     }
     /** 按当前选中的连接方式，把网络模式映射到 PTP 客户端 */
@@ -2090,6 +2209,7 @@ class DoukState(
     fun disconnect() {
         // 用户主动断开：先暂停自动探测，别刚断开 20 秒又被自动连回去。
         autoConnectPaused = true
+        cancelStaRecovery()
         lastAutoConnectAttemptAt = System.currentTimeMillis()
         detectedWifiRole = null
         vm.disconnect()
@@ -2105,60 +2225,34 @@ class DoukState(
     }
 
     /**
-     * 一键完成尼康配对：先发 0x952B 取验证码，再自动发 0x935A 确认。
-     * 用户不需要看机身验证码，也不需要手动点第二次；相机没准备好时自动重试，
-     * 最多 3 轮（每轮之间重发一次 0x952B），仍失败就只弹一条 Toast。
+     * 一键完成尼康配对：0x952B 取码 → 等机身落库 → 0x935A 确认。
+     * 相机只回待配对能力集时，无论手机热点还是路由器都可能需要注册，
+     * 由 [NikonPtpClient.completePairingNow] 统一按真实会话判定，不再用拓扑一刀切。
      */
     fun confirmPairing(context: Context) {
         if (pairingBusy) return
-        // 相机热点（AP）模式下绝不发 0x952B：这条主机注册命令会让机身把当前 AP 会话踢掉，
-        // 之后十几秒内 15740 不再接受连接，表现就是「连上热点 → 一点匹配 → 相机显示失败」。
-        // AP 模式本来就走「直连 + 机身屏幕确认」，绕开配对即可。
-        if (detectedWifiRole == ConnectMode.WIFI_AP) {
-            DoukLog.w("Pair", "AP_PAIRING_BLOCKED", "note" to "0x952B skipped in camera AP mode")
-            Toast.makeText(context, "相机热点模式下不需要主机配对，已跳过（配对命令会让机身在十几秒内断开）。请直接点「重试」",
-                Toast.LENGTH_LONG).show()
-            return
-        }
         pairingBusy = true
         pairingCode = null
-        DoukLog.i("Pair", "AUTO_BEGIN", "stage" to vm.connectionStage.value)
+        DoukLog.i("Pair", "AUTO_BEGIN", "stage" to vm.connectionStage.value, "topology" to detectedWifiRole)
         ioScope.launch {
             try {
-                // 第一次 0x952B：有的机身要它先把配对会话打开
-                runCatching { vm.ptpClient.requestPairingNow() }
-                var accepted = false
-                var lastCode = -1
-                for (attempt in 0 until 3) {
-                    delay(if (attempt == 0) 900L else 1500L)
-                    val code = runCatching { vm.ptpClient.submitPairingNow() }.getOrElse { e ->
-                        DoukLog.e("Pair", "AUTO_SUBMIT_FAIL", "attempt" to attempt + 1, "error" to (e.message ?: ""))
-                        -1
-                    }
-                    lastCode = code
-                    DoukLog.i("Pair", "AUTO_SUBMIT", "attempt" to attempt + 1, "code" to "0x%04X".format(code))
-                    if (code == 0x2001) {
-                        accepted = true
-                        break
-                    }
-                    // 第一轮被拒时重发一次 0x952B，再继续确认（不少机型要两次往返才切到正常服务）
-                    if (attempt == 0) runCatching { vm.ptpClient.requestPairingNow() }
-                }
-                if (!accepted) {
+                val code = vm.ptpClient.completePairingNow()
+                DoukLog.i("Pair", "AUTO_SUBMIT", "code" to "0x%04X".format(code))
+                if (code != 0x2001) {
                     withContext(Dispatchers.Main) {
                         pairingBusy = false
+                        val why = if (code == 0x2019) "相机忙，正在处理上一轮连接"
+                        else "相机没有接受这次确认"
                         Toast.makeText(
                             context,
-                            "配对未完成（0x%04X），请让相机停在「连接至智能设备」界面再点一次".format(lastCode),
+                            "配对未完成（0x%04X）：$why。请等 5 秒再点一次「确认匹配」".format(code),
                             Toast.LENGTH_LONG
                         ).show()
                     }
                     return@launch
                 }
                 // 配对完成后相机会把内部服务从「配对服务」切到「正常服务」，并重启 Wi-Fi：
-                // 表现为机身屏幕显示已连接、而本机连 15740 一律超时。必须等它重新监听再握手，
-                // 且要允许换 IP（热点可能重新分配地址）。不能只探测一次就判失败。
-                vm.ptpClient.clearPairingRequired()
+                // 表现为机身屏幕显示已连接、而本机连 15740 一律超时。必须等它重新监听再握手。
                 withContext(Dispatchers.Main) {
                     pairingRequired = false
                     pairingBusy = false
@@ -2166,6 +2260,7 @@ class DoukState(
                     DoukLog.i("Pair", "AUTO_ACCEPTED")
                 }
                 vm.disconnect()
+                cancelStaRecovery()
                 reconnectAfterPairing(context)
             } catch (e: Exception) {
                 withContext(Dispatchers.Main) {
@@ -2186,7 +2281,8 @@ class DoukState(
      * 还会被 DHCP 换到别的 IP。所以这里按「等待 → 探测 → 换 IP → 再探测」循环，而不是探一次就报失败。
      */
     private suspend fun reconnectAfterPairing(context: Context) {
-        val plan = listOf(1500L, 2000L, 2500L, 3000L, 3500L, 4000L)
+        // 三代/二代机身重启 Wi-Fi 的窗口不一样：给到 ~27 秒，避免 16 秒就判失败。
+        val plan = listOf(1500L, 2000L, 2500L, 3000L, 3500L, 4000L, 5000L, 5500L)
         var ip = lastHotIp.ifBlank { lastTargetIp.ifBlank { vm.cameraIp } }
         withContext(Dispatchers.Main) {
             lastHint = "配对已成功。机身正在重启 Wi-Fi、把服务切到「正常模式」，端口会关十几秒，正在等它回来…"
@@ -2237,7 +2333,7 @@ class DoukState(
         }
         withContext(Dispatchers.Main) {
             pairingMessage = ""
-            lastHint = "配对已完成，但相机在 ~25 秒内没有重新开放 ${CameraLanProbe.PTP_PORT}。" +
+            lastHint = "配对已完成，但相机在 ~27 秒内没有重新开放 ${CameraLanProbe.PTP_PORT}。" +
                 "很多机型核对完验证码会自动退出「连接至智能设备」菜单：请回到相机确认该菜单仍显示已连接" +
                 "（或重新进入一次），再点「搜索相机设备」。"
         }

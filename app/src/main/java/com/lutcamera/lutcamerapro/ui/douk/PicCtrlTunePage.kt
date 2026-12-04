@@ -5,11 +5,13 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color as GColor
+import android.graphics.ColorSpace
 import android.graphics.LinearGradient
 import android.graphics.Paint
 import android.graphics.RectF
 import android.graphics.Shader
 import android.net.Uri
+import android.os.Build
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -29,6 +31,8 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -66,6 +70,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.lutcamera.lutcamerapro.R
 import com.lutcamera.lutcamerapro.ui.screens.connect.nikon.NikonViewModel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -95,9 +100,10 @@ internal fun PicCtrlTunePage(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
-    var mode by remember { mutableIntStateOf(0) } // 0 内置 1 文件 2 滤镜 3 照片
     var base by remember { mutableStateOf<PictureControl?>(null) }
     var baseLabel by remember { mutableStateOf("") }
+    var baseName by remember { mutableStateOf("") }
+    var baseNikonBytes by remember { mutableStateOf<ByteArray?>(null) }
     var contrast by remember { mutableFloatStateOf(0f) }
     var brightness by remember { mutableFloatStateOf(0f) }
     var saturation by remember { mutableFloatStateOf(0f) }
@@ -115,9 +121,11 @@ internal fun PicCtrlTunePage(
     var confirmWrite by remember { mutableStateOf(false) }
 
     // 换底子时把微调归零，先让人看到这个底子本来的样子
-    fun pickBase(pc: PictureControl?, label: String) {
+    fun pickBase(pc: PictureControl?, label: String, rawNikon: ByteArray? = null) {
         base = pc
         baseLabel = label
+        baseName = pc?.name.orEmpty()
+        baseNikonBytes = rawNikon
         contrast = 0f
         brightness = 0f
         saturation = 0f
@@ -126,7 +134,11 @@ internal fun PicCtrlTunePage(
     }
 
     LaunchedEffect(Unit) {
-        sample = withContext(Dispatchers.Default) { buildSampleBitmap() }
+        sample = withContext(Dispatchers.IO) {
+            runCatching {
+                BitmapFactory.decodeResource(context.resources, R.drawable.lianjing_ref_template)
+            }.getOrNull() ?: buildSampleBitmap()
+        }
         if (previewSrc == null) previewSrc = sample
         files = withContext(Dispatchers.IO) {
             DoukPrefs.importedResources(context).map { it.name }
@@ -134,11 +146,14 @@ internal fun PicCtrlTunePage(
         if (vm.isConnected && vm.builtinPcInfos.isEmpty()) vm.loadBuiltinPcs()
     }
 
-    val tuned = remember(base, contrast, brightness, saturation, sharp, clarity) {
+    val hasEdits = contrast != 0f || brightness != 0f || saturation != 0f ||
+        sharp != 0f || clarity != 0f
+    val tuned = remember(base, baseName, contrast, brightness, saturation, sharp, clarity) {
         base?.let { b ->
             val curve = tuneCurve(b.curve, contrast, brightness)
             b.copy(
-                name = PictureControlCodec.asciiName("TUNE_C$slotIndex"),
+                // 不再强改成 TUNE_Cx：沿用导入文件自己的名字。
+                name = PictureControlCodec.asciiName(baseName.ifBlank { b.name }),
                 curve = curve,
                 params = b.params.copy(
                     sharp = sharp,
@@ -156,7 +171,7 @@ internal fun PicCtrlTunePage(
             previewOut = null
             return@LaunchedEffect
         }
-        previewOut = withContext(Dispatchers.Default) { renderTone(src, out.curve, saturation) }
+        previewOut = withContext(Dispatchers.Default) { renderTone(src, out) }
     }
 
     val photoPicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
@@ -176,6 +191,96 @@ internal fun PicCtrlTunePage(
         }
     }
 
+    // 导入槽位里直接选手机文件：先复制进资源库，再当成底子微调，不再走「导入预设」直写。
+    val filePicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        val name = displayNameOf(context, uri) ?: "preset.np3"
+        val e = ext(name)
+        if (e !in setOf("np3", "ncp", "np2", "cube", "3dl", "look")) {
+            msg = "只支持 .NP3 / .NCP / .NP2 / .cube / .3dl / .look"
+            return@rememberLauncherForActivityResult
+        }
+        building = true
+        msg = "正在导入 $name…"
+        scope.launch {
+            val isNikon = e in setOf("np3", "ncp", "np2")
+            val maxBytes = if (isNikon) PictureControlCodec.MAX_NIKON_FILE_BYTES.toLong() else 32L * 1024 * 1024
+            val fileOk = withContext(Dispatchers.IO) {
+                runCatching {
+                    val f = java.io.File(DoukPrefs.lutDir(context), name)
+                    context.contentResolver.openInputStream(uri)?.use { input ->
+                        f.outputStream().use { out ->
+                            val buf = ByteArray(8192)
+                            var total = 0L
+                            while (true) {
+                                val n = input.read(buf)
+                                if (n <= 0) break
+                                total += n
+                                if (total > maxBytes) error("文件超过大小上限")
+                                out.write(buf, 0, n)
+                            }
+                        }
+                    } ?: error("读不到文件")
+                }.isSuccess
+            }
+            if (!fileOk) {
+                building = false
+                msg = "导入失败：文件读不出来或超过大小上限"
+                return@launch
+            }
+            val f = java.io.File(DoukPrefs.lutDir(context), name)
+            var flexibleNotice: String? = null
+            var sourceBytes: ByteArray? = null
+            if (isNikon) {
+                val bytes = withContext(Dispatchers.IO) {
+                    runCatching { f.readBytes() }.getOrNull()
+                }
+                sourceBytes = bytes
+                if (bytes != null) {
+                    val reject = runCatching { PictureControlCodec.nikonFileRejection(bytes) }.getOrNull()
+                    if (reject != null) {
+                        building = false
+                        msg = "$name：$reject"
+                        return@launch
+                    }
+                    flexibleNotice = runCatching {
+                        PictureControlCodec.flexibleColorWarning(bytes)
+                    }.getOrNull()
+                }
+            }
+            val pc = withContext(Dispatchers.IO) {
+                if (isNikon) {
+                    sourceBytes?.let {
+                        PictureControlCodec.fromNikonBytes(
+                            it, name.substringBeforeLast('.'), preferFileFallback = false,
+                            allowFlexible = true
+                        )
+                    }
+                } else {
+                    val lib = runCatching { FilterLibrary.load(context) }.getOrNull()
+                    lib?.runtime?.lut("res:$name")?.let { lut ->
+                        PictureControlCodec.fromLut(
+                            lut, PictureControlCodec.asciiName(name.substringBeforeLast('.'))
+                        )
+                    }
+                }
+            }
+            files = withContext(Dispatchers.IO) {
+                DoukPrefs.importedResources(context).map { it.name }
+            }
+            building = false
+            if (pc == null) {
+                msg = "文件已存进资源库，但没有解析出可用曲线"
+            } else {
+                pickBase(pc, name, sourceBytes)
+                msg = buildString {
+                    append("已导入「$name」，可以微调后写入 C-$slotIndex")
+                    flexibleNotice?.let { append("\n").append(it) }
+                }
+            }
+        }
+    }
+
     val previewPicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
         scope.launch {
@@ -185,6 +290,15 @@ internal fun PicCtrlTunePage(
     }
 
     BackHandler(onBack = onBack)
+
+    val scrollState = rememberScrollState()
+    // 写入结果出现在页面最底部；自动滚过去，避免被底栏挡住看不到。
+    LaunchedEffect(msg) {
+        if (msg.isNotBlank()) {
+            kotlinx.coroutines.delay(120)
+            scrollState.animateScrollTo(scrollState.maxValue)
+        }
+    }
 
     Column(modifier = Modifier.fillMaxSize()) {
         Row(
@@ -214,197 +328,109 @@ internal fun PicCtrlTunePage(
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .verticalScroll(rememberScrollState())
+                .verticalScroll(scrollState)
                 .padding(horizontal = DoukSpace.page)
         ) {
             Spacer(modifier = Modifier.height(DoukSpace.xs))
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                PcPill("内置", mode == 0) { mode = 0 }
-                PcPill("文件", mode == 1) { mode = 1 }
-                PcPill("滤镜", mode == 2) { mode = 2 }
-                PcPill("照片", mode == 3) { mode = 3 }
-            }
-            Spacer(modifier = Modifier.height(10.dp))
 
             PcCard {
-                when (mode) {
-                    0 -> {
-                        if (vm.builtinPcInfos.isEmpty()) {
-                            PcRow(
-                                title = if (vm.isConnected) "读取内置校准" else "需先连接相机",
-                                subtitle = "从机身读 11 个内置优化校准的参数与曲线",
-                                value = if (vm.picCtrlBusy) "读取中…" else "读取",
-                                enabled = vm.isConnected && !vm.picCtrlBusy
-                            ) { vm.loadBuiltinPcs() }
-                        } else {
-                            // 内置档位改成下拉选择：11 行列表要点开长滚动，选完还要再滑回来调整；
-                            // 下拉只占一行，选完立刻在下面拖动滑块做微调。
-                            var expanded by remember { mutableStateOf(false) }
-                            fun builtinTag(info: NikonViewModel.BuiltinPcInfo): String = when {
-                                info.pc == null && info.item in setOf(4, 9, 0x0A) ->
-                                    "单色项：曲线做不出黑白，暂不支持"
-                                info.pc == null -> "机身未返回数据，暂不可用"
-                                info.bytes >= PictureControlCodec.PAYLOAD_SIZE ->
-                                    "机身内置 · ${info.bytes} 字节"
-                                else -> "机身内置 · App 近似曲线（相机不给曲线）"
-                            }
-                            val current = vm.builtinPcInfos.firstOrNull { it.name == baseLabel }
-                            Box {
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clickable { expanded = true }
-                                        .padding(horizontal = 16.dp, vertical = 14.dp),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text(
-                                            current?.name ?: "选择内置优化校准",
-                                            fontSize = 14.sp,
-                                            color = if (current != null) DoukColors.textPrimary else DoukColors.textSecondary
-                                        )
-                                        Spacer(modifier = Modifier.height(3.dp))
-                                        Text(
-                                            current?.let { builtinTag(it) } ?: "从机身 11 档内置里选一个，再往下微调",
-                                            fontSize = 11.sp,
-                                            color = DoukColors.textTertiary
-                                        )
-                                    }
-                                    Text("▾", fontSize = 16.sp, color = DoukColors.textTertiary)
-                                }
-                                DropdownMenu(
-                                    expanded = expanded,
-                                    onDismissRequest = { expanded = false }
-                                ) {
-                                    vm.builtinPcInfos.forEach { info ->
-                                        DropdownMenuItem(
-                                            enabled = info.pc != null,
-                                            text = {
-                                                Column {
-                                                    Text(
-                                                        info.name,
-                                                        fontSize = 14.sp,
-                                                        color = if (info.pc != null) DoukColors.textPrimary
-                                                        else DoukColors.textTertiary
-                                                    )
-                                                    Text(
-                                                        builtinTag(info),
-                                                        fontSize = 10.sp,
-                                                        color = DoukColors.textTertiary
-                                                    )
-                                                }
-                                            },
-                                            onClick = {
-                                                pickBase(info.pc, info.name)
-                                                expanded = false
-                                            }
-                                        )
-                                    }
-                                }
-                            }
-                            if (current != null && current.pc == null) {
-                                PcDivider()
-                                Text(
-                                    "这一档相机没有返回可用的校准数据，换其它档再试。",
-                                    fontSize = 11.sp,
-                                    color = DoukColors.textTertiary,
-                                    modifier = Modifier.padding(16.dp)
-                                )
-                            }
-                        }
-                    }
-                    1 -> {
-                        val usable = files.filter {
-                            ext(it) in setOf("np3", "ncp", "np2", "cube", "3dl", "look")
-                        }
-                        if (usable.isEmpty()) {
-                            Text(
-                                "还没有导入文件。可以用资源管理导入，或回到上一页用「导入预设」。",
-                                fontSize = 12.sp,
-                                color = DoukColors.textTertiary,
-                                modifier = Modifier.padding(16.dp)
-                            )
-                        }
-                        usable.forEach { fileName ->
-                            TuneChoiceRow(
-                                name = fileName,
-                                tag = if (ext(fileName) in setOf("np3", "ncp", "np2")) "尼康校准文件" else "LUT",
-                                active = baseLabel == fileName
-                            ) {
-                                building = true
-                                msg = ""
-                                scope.launch {
-                                    val pc = withContext(Dispatchers.IO) {
-                                        val f = DoukPrefs.importedResources(context)
-                                            .firstOrNull { it.name == fileName }
-                                        if (ext(fileName) in setOf("np3", "ncp", "np2")) {
-                                            f?.let {
-                                                PictureControlCodec.fromNikonFile(
-                                                    it,
-                                                    PictureControlCodec.asciiName(fileName.substringBeforeLast('.'))
-                                                )
-                                            }
-                                        } else {
-                                            val lib = runCatching { FilterLibrary.load(context) }.getOrNull()
-                                            lib?.runtime?.lut("res:$fileName")?.let {
-                                                PictureControlCodec.fromLut(
-                                                    it,
-                                                    PictureControlCodec.asciiName(fileName.substringBeforeLast('.'))
-                                                )
-                                            }
+                PcRow(
+                    title = "从手机文件导入",
+                    subtitle = "支持 .NP3 / .NCP / .NP2 / .CUBE / .3DL / .LOOK；导入后可微调再写入",
+                    value = if (building) "导入中…" else "选择",
+                    enabled = !building && !busy
+                ) { filePicker.launch("*/*") }
+                PcDivider()
+                val usable = files.filter {
+                    ext(it) in setOf("np3", "ncp", "np2", "cube", "3dl", "look")
+                }
+                // 文件多时列表会拖得很长；只读每个文件头判断一次 Flexible Color，
+                // 1 KiB 以内的 NP3 读条数很便宜，不放到每次 recomposition 里。
+                val flexibleNames = remember(files) {
+                    files.filter { ext(it) == "np3" }.mapNotNull { name ->
+                        val f = runCatching {
+                            DoukPrefs.importedResources(context).firstOrNull { it.name == name }
+                        }.getOrNull()
+                        val bytes = f?.let { runCatching { it.readBytes() }.getOrNull() }
+                        if (bytes != null && PictureControlCodec.isFlexibleColor(bytes)) name else null
+                    }.toSet()
+                }
+                if (usable.isNotEmpty() && flexibleNames.isNotEmpty()) {
+                    Text(
+                        "带「灵活颜色」标签的 NP3 会按完整配方渲染，不再只套一条近似曲线。",
+                        fontSize = 11.sp,
+                        lineHeight = 16.sp,
+                        color = DoukColors.textTertiary,
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)
+                    )
+                    PcDivider()
+                }
+                if (usable.isEmpty()) {
+                    Text(
+                        "还没有文件。点上面的「从手机文件导入」，选一个 .NP3 / .NCP / .CUBE 文件。",
+                        fontSize = 12.sp,
+                        lineHeight = 18.sp,
+                        color = DoukColors.textTertiary,
+                        modifier = Modifier.padding(16.dp)
+                    )
+                }
+                LazyColumn(
+                    modifier = Modifier.height(
+                        if (usable.size > 4) 300.dp else (usable.size * 62).dp
+                    )
+                ) {
+                    items(usable, key = { it }) { fileName ->
+                    TuneChoiceRow(
+                        name = fileName,
+                        tag = when {
+                            fileName in flexibleNames -> "灵活颜色"
+                            ext(fileName) in setOf("np3", "ncp", "np2") -> "尼康校准文件"
+                            else -> "LUT"
+                        },
+                        active = baseLabel == fileName
+                    ) {
+                        building = true
+                        msg = ""
+                        scope.launch {
+                            val loaded = withContext(Dispatchers.IO) {
+                                val f = DoukPrefs.importedResources(context)
+                                    .firstOrNull { it.name == fileName }
+                                var sourceBytes: ByteArray? = null
+                                val pc = if (ext(fileName) in setOf("np3", "ncp", "np2")) {
+                                    f?.let {
+                                        sourceBytes = runCatching { it.readBytes() }.getOrNull()
+                                        sourceBytes?.let { b ->
+                                            PictureControlCodec.fromNikonBytes(
+                                                b,
+                                                fileName.substringBeforeLast('.'),
+                                                preferFileFallback = false,
+                                                allowFlexible = true
+                                            )
                                         }
                                     }
-                                    building = false
-                                    if (pc == null) {
-                                        msg = "这个文件里没有可用曲线"
-                                    } else {
-                                        pickBase(pc, fileName)
-                                        msg = ""
+                                } else {
+                                    val lib = runCatching { FilterLibrary.load(context) }.getOrNull()
+                                    lib?.runtime?.lut("res:$fileName")?.let {
+                                        PictureControlCodec.fromLut(
+                                            it,
+                                            PictureControlCodec.asciiName(fileName.substringBeforeLast('.'))
+                                        )
                                     }
                                 }
+                                pc to sourceBytes
                             }
-                            PcDivider()
-                        }
-                    }
-                    2 -> {
-                        TUNE_FILTER_ASCII.keys.forEach { name ->
-                            TuneChoiceRow(
-                                name = name,
-                                tag = "App 内置滤镜",
-                                active = baseLabel == name
-                            ) {
-                                val look = FILTER_LOOKS[name] ?: return@TuneChoiceRow
-                                pickBase(
-                                    PictureControlCodec.fromLook(
-                                        TUNE_FILTER_ASCII[name] ?: "LENS",
-                                        look.exposure, look.contrast, look.saturation, look.fade
-                                    ),
-                                    name
-                                )
+                            building = false
+                            val (pc, raw) = loaded
+                            if (pc == null) {
+                                msg = "这个文件里没有可用曲线"
+                            } else {
+                                pickBase(pc, fileName, raw)
                                 msg = ""
                             }
-                            PcDivider()
                         }
                     }
-                    else -> {
-                        PcRow(
-                            title = if (sourcePhoto == null) "选一张照片" else "换一张照片",
-                            subtitle = "按这张照片的明暗分布取基础影调",
-                            value = "选择"
-                        ) { photoPicker.launch("image/*") }
-                        PcDivider()
-                        Box(modifier = Modifier.padding(top = 4.dp)) {
-                            TuneSlider("照片强度", strength) { v ->
-                                strength = v
-                                val bmp = sourcePhoto ?: return@TuneSlider
-                                previewSrc = bmp
-                                pickBase(
-                                    PictureControlCodec.fromPhoto(bmp, "LENS_PHOTO", strength),
-                                    "参考照片"
-                                )
-                            }
-                        }
-                    }
+                    PcDivider()
+                }
                 }
             }
 
@@ -432,9 +458,9 @@ internal fun PicCtrlTunePage(
                 ) { previewPicker.launch("image/*") }
                 PcDivider()
                 PcRow(
-                    title = "恢复示例图",
-                    subtitle = "回到内置的灰阶与色彩示例",
-                    value = "示例"
+                    title = "恢复内置样片",
+                    subtitle = "回到内置的 NEF 实拍样片",
+                    value = "样片"
                 ) { previewSrc = sample }
             }
 
@@ -508,13 +534,19 @@ internal fun PicCtrlTunePage(
 
     if (confirmWrite) {
         val pc = tuned
-        AlertDialog(
+        val flexibleBase = baseNikonBytes?.let { PictureControlCodec.isFlexibleColor(it) } == true
+        DoukAlertDialog(
             onDismissRequest = { confirmWrite = false },
-            title = { Text("写入 C-$slotIndex？") },
+            title = { Text(if (flexibleBase) "这是尼康灵活颜色文件" else "写入 C-$slotIndex？") },
             text = {
                 Text(
-                    "会先备份 C-$slotIndex 现在的内容，再写入" +
-                        (baseLabel.ifBlank { "微调" }) + "这一版的配方。"
+                    if (flexibleBase) {
+                        "该文件可能是基于尼康灵活颜色的文件，通过应用导入的色彩可能存在问题，" +
+                            "请使用内存卡导入支持的相机。仍要写入 C-$slotIndex 吗？"
+                    } else {
+                        "会先备份 C-$slotIndex 现在的内容，再写入" +
+                            (baseLabel.ifBlank { "微调" }) + "这一版的配方。"
+                    }
                 )
             },
             confirmButton = {
@@ -523,12 +555,17 @@ internal fun PicCtrlTunePage(
                     if (pc == null) return@TextButton
                     busy = true
                     msg = "正在写入 C-$slotIndex…"
-                    vm.importPictureControl(slotIndex, pc) { r ->
+                    vm.importPictureControl(
+                        slotIndex,
+                        pc,
+                        // 没动滑杆就把原文件字节原样发过去；动过才按曲线重建。
+                        if (hasEdits) null else baseNikonBytes
+                    ) { r ->
                         msg = r
                         busy = false
                         onWritten(r)
                     }
-                }) { Text("写入", color = DoukColors.accent) }
+                }) { Text(if (flexibleBase) "继续导入" else "写入", color = DoukColors.accent) }
             },
             dismissButton = {
                 TextButton(onClick = { confirmWrite = false }) {
@@ -646,10 +683,21 @@ private fun tuneCurve(base: FloatArray, contrast: Float, brightness: Float): Flo
     return out
 }
 
-/** 把曲线与饱和度套到预览图上（只在缩略图上算，几百毫秒内）。 */
-private fun renderTone(src: Bitmap, curve: FloatArray, saturation: Float): Bitmap {
-    val w = src.width
-    val h = src.height
+/** 把曲线与饱和度套到预览图上（只在缩略图上算，几百毫秒内）。
+ *
+ * 相机 RAW 内嵌预览常带 Adobe RGB / Display P3 的 ICC；直接 getPixels 读到的是
+ * 广色域数值，再按 sRGB 解释就会偏色。先统一转到 sRGB，再按「亮度保色」处理：
+ * 曲线只改亮度，RGB 按同一比例缩放，避免逐通道查表把彩色区域的色相拉开。
+ */
+internal fun renderTone(src: Bitmap, pc: PictureControl): Bitmap {
+    pc.flexible?.let { return it.render(src) }
+    return renderTone(src, pc.curve, pc.params.saturation)
+}
+
+internal fun renderTone(src: Bitmap, curve: FloatArray, saturation: Float): Bitmap {
+    val source = ensureSrgb(src)
+    val w = source.width
+    val h = source.height
     val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
     val lut = IntArray(256) { i ->
         val idx = i.coerceIn(0, curve.lastIndex)
@@ -659,14 +707,21 @@ private fun renderTone(src: Bitmap, curve: FloatArray, saturation: Float): Bitma
     val px = IntArray(w)
     val rowOut = IntArray(w)
     for (y in 0 until h) {
-        src.getPixels(px, 0, w, 0, y, w, 1)
+        source.getPixels(px, 0, w, 0, y, w, 1)
         for (x in 0 until w) {
             val c = px[x]
             val a = c ushr 24 and 0xFF
-            val r = lut[c shr 16 and 0xFF]
-            val g = lut[c shr 8 and 0xFF]
-            val b = lut[c and 0xFF]
-            val gray = 0.299f * r + 0.587f * g + 0.114f * b
+            val r0 = c shr 16 and 0xFF
+            val g0 = c shr 8 and 0xFF
+            val b0 = c and 0xFF
+            // Rec.709 亮度；曲线按亮度查一次，再按比例缩放 RGB。
+            val y0 = 0.2126f * r0 + 0.7152f * g0 + 0.0722f * b0
+            val y1 = lut[y0.roundToInt().coerceIn(0, 255)].toFloat()
+            val gain = if (y0 <= 1f) 0f else (y1 / y0).coerceIn(0f, 4f)
+            val r = (r0 * gain).coerceIn(0f, 255f)
+            val g = (g0 * gain).coerceIn(0f, 255f)
+            val b = (b0 * gain).coerceIn(0f, 255f)
+            val gray = 0.2126f * r + 0.7152f * g + 0.0722f * b
             val nr = (gray + (r - gray) * sat).roundToInt().coerceIn(0, 255)
             val ng = (gray + (g - gray) * sat).roundToInt().coerceIn(0, 255)
             val nb = (gray + (b - gray) * sat).roundToInt().coerceIn(0, 255)
@@ -674,11 +729,27 @@ private fun renderTone(src: Bitmap, curve: FloatArray, saturation: Float): Bitma
         }
         out.setPixels(rowOut, 0, w, 0, y, w, 1)
     }
+    if (source !== src) source.recycle()
     return out
 }
 
+/** 广色域源图先转成 sRGB；已经是 sRGB 就原样返回，避免多一次大图拷贝。 */
+private fun ensureSrgb(src: Bitmap): Bitmap {
+    if (Build.VERSION.SDK_INT < 26) return src
+    val cs = runCatching { src.colorSpace }.getOrNull() ?: return src
+    if (runCatching { cs.isSrgb }.getOrDefault(true)) return src
+    return runCatching {
+        val out = Bitmap.createBitmap(src.width, src.height, Bitmap.Config.ARGB_8888)
+        Canvas(out).drawBitmap(
+            src, 0f, 0f,
+            Paint(Paint.FILTER_BITMAP_FLAG).apply { colorFilter = null }
+        )
+        out
+    }.getOrDefault(src)
+}
+
 /** 内置示例图：天空渐变 + 灰阶条 + 肤色/绿/蓝三块，够看影调与饱和度变化。 */
-private fun buildSampleBitmap(w: Int = 640, h: Int = 420): Bitmap {
+internal fun buildSampleBitmap(w: Int = 640, h: Int = 420): Bitmap {
     val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
     val canvas = Canvas(bmp)
     val paint = Paint(Paint.ANTI_ALIAS_FLAG)

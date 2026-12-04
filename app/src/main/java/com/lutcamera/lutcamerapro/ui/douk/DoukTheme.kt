@@ -12,14 +12,16 @@ import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.draw.shadow
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.drawOutline
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.TextStyle
@@ -28,8 +30,21 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowCompat
-import dev.chrisbanes.haze.HazeStyle
-import dev.chrisbanes.haze.hazeEffect
+import com.kyant.backdrop.Backdrop
+import com.kyant.backdrop.backdrops.emptyBackdrop
+import com.kyant.backdrop.drawBackdrop
+import com.kyant.backdrop.effects.blur
+import com.kyant.backdrop.effects.lens
+import com.kyant.backdrop.effects.vibrancy
+import com.kyant.backdrop.highlight.Highlight
+import com.kyant.backdrop.shadow.Shadow
+import dev.chrisbanes.haze.HazeInput
+import dev.chrisbanes.haze.HazeState
+import dev.chrisbanes.haze.blur.HazeBlurStyle
+import dev.chrisbanes.haze.blur.hazeBlur
+
+/** 页面内容录制成的 Backdrop 源；底栏和浮层从它里面取真实折射背景。 */
+val LocalDoukBackdrop = staticCompositionLocalOf<Backdrop> { emptyBackdrop() }
 
 /** 主题色预设，设置页的「app 主题色」用这些名字 */
 val DoukAccentPresets = listOf(
@@ -66,7 +81,7 @@ object DoukColors {
     /** 界面对比度固定 80%：1.0 太硬、0.35 发灰，取中间 */
     internal val contrastState = mutableStateOf(0.80f)
     /** 全站共享的背景源状态：页面内容画一次，卡片/底栏从里面取真实模糊。 */
-    internal val hazeState = dev.chrisbanes.haze.HazeState()
+    internal val hazeState = HazeState()
 
     val accent: Color get() = accentState.value
 
@@ -255,18 +270,19 @@ fun Modifier.doukShadow(
  * 卡片表面：关掉「玻璃质感」时是原来的实色；
  * 打开后换成磨砂玻璃：柔光渐变 + 主色光晕 + 高光描边。
  *
- * 性能说明：卡片不再逐张调用 Haze 的真实模糊。页面滚动时几十张卡片同时
+ * 性能说明：页面卡片不再逐张调用真实高斯模糊。页面滚动时几十张卡片同时
  * 重新计算 RenderEffect 是「突然变卡」的主因；这里用统一的半透明底色
- * 模拟磨砂层，不做渐变，底栏单独保留一层真实模糊。
+ * 模拟磨砂层，不做渐变；底部栏与浮层则单独用 Backdrop 做真实折射。
  * [tint] 用于选中/警告态，只染一层很淡的语义色；[baseColor] 用于嵌套的
  * surfaceMuted 小卡，保持原来的深浅层级。
  */
+@Composable
 fun Modifier.doukCardSurface(
     shape: Shape = DoukShapes.card,
     tint: Color = Color.Transparent,
     baseColor: Color = Color.Transparent,
     /** 独立窗口（比如图片查看器那种 Dialog）要传自己的 HazeState，全局状态在别的窗口里取不到背景 */
-    haze: dev.chrisbanes.haze.HazeState = DoukColors.hazeState,
+    haze: HazeState = DoukColors.hazeState,
     /** 卡面不透明度：默认 0.60，压在黑底上时调高一点，字才看得清 */
     fillAlpha: Float = 0.78f
 ): Modifier {
@@ -284,21 +300,24 @@ fun Modifier.doukCardSurface(
     }
     val opacity = fillAlpha
     val fill = cardBase.copy(alpha = opacity)
+    val blurStyle = remember(haze) {
+        HazeBlurStyle {
+            // 背景色留空，模糊层单独画；浅色卡面自己用 80% 透明度压在上面，
+            // 否则模糊图会盖住底色，卡片就成了「透着一堆照片」的雾面，字看不清。
+            backgroundColor(Color.Transparent)
+            colorEffects(emptyList())
+            // 直接给满用户设置的模糊半径（0–32dp）。之前封在 20dp 且卡片打七五折，
+            // 小字和图标透过来还是能认出来，看起来就像「没糊」。
+            blurRadius((DoukColors.materialBlur * 1.9f).coerceIn(0f, 60f).dp)
+            noiseFactor(0f)
+        }
+    }
 
     var surface = this
         .clip(shape)
-        .hazeEffect(
-            state = haze,
-            style = HazeStyle(
-                // 背景色留空，模糊层单独画；浅色卡面自己用 80% 透明度压在上面，
-                // 否则模糊图会盖住底色，卡片就成了「透着一堆照片」的雾面，字看不清。
-                backgroundColor = Color.Transparent,
-                tints = emptyList(),
-                // 直接给满用户设置的模糊半径（0–32dp）。之前封在 20dp 且卡片打七五折，
-                // 小字和图标透过来还是能认出来，看起来就像「没糊」。
-                blurRadius = (DoukColors.materialBlur * 1.9f).coerceIn(0f, 60f).dp,
-                noiseFactor = 0f
-            )
+        .hazeBlur(
+            input = HazeInput.Sources(haze),
+            style = blurStyle,
         )
         // 浅色卡面：78% 不透明度，压住背后的模糊层，字和图标才立得住。
         .background(fill, shape)
@@ -353,83 +372,196 @@ fun Modifier.doukFlatSurface(
 }
 
 /**
- * 底部 Douk 栏：背后真实高斯模糊 + 一层 80% 的浅色底，图标文字清楚。
- * 模糊半径直接取「外观设置 → 模糊强度」，0–32dp 实时生效。
+ * 弹层/弹窗里的玻璃卡片。
+ *
+ * 浮层已经挂在主窗口的 DoukOverlayHost 里，和页面内容在同一个 Window；页面内容用
+ * Backdrop 的 layerBackdrop 录成纹理，这里再用 drawBackdrop 取真实背景做折射。
+ * 不依赖 Popup / Dialog 的独立窗口，也不会出现「只有半透明白底、没有折射」。
  */
-fun Modifier.doukGlassDock(shape: Shape): Modifier {
-    if (!DoukColors.glass) return background(DoukColors.surface, shape)
-    val dark = DoukColors.isDark
-    // 底栏同样改成「浅色底压 80%」的画法：模糊层在下、浅色层在上，图标文字才够清楚。
-    // 底栏单独按用户要求回到 60%：卡片是 78%，底栏保留更通透的一档
-    val fill = if (dark) {
-        Color(0xFF20242C).copy(alpha = 0.60f)
-    } else {
-        Color(0xFFFBFCFE).copy(alpha = 0.60f)
+@Composable
+fun Modifier.doukPopoverGlass(
+    shape: RoundedCornerShape = DoukShapes.card,
+    tint: Color = Color.Transparent,
+    fillAlpha: Float = 0.46f
+): Modifier {
+    if (!DoukColors.glass) {
+        return background(if (tint == Color.Transparent) DoukColors.cardLight else tint, shape)
     }
+    val dark = DoukColors.isDark
+    val backdrop = LocalDoukBackdrop.current
+    val veil = DoukColors.cardLight.copy(alpha = fillAlpha)
+    val tintLayer = if (tint == Color.Transparent) Color.Transparent else tint.copy(alpha = 0.08f)
+    val edge = Color.White.copy(alpha = if (dark) 0.30f else 0.46f)
+    return this.drawBackdrop(
+        backdrop = backdrop,
+        shape = { shape },
+        effects = {
+            vibrancy()
+            blur(40.dp.toPx())
+            lens(
+                refractionHeight = 30.dp.toPx(),
+                refractionAmount = 52.dp.toPx(),
+                depthEffect = true,
+            )
+        },
+        highlight = {
+            Highlight.Default.copy(alpha = if (dark) 0.92f else 1.0f)
+        },
+        // 外层 ParamPickerCard 已经有一层 doukShadow，这里不再叠第二层投影。
+        shadow = null,
+        onDrawSurface = {
+            drawRect(veil)
+            // 斜向柔光：玻璃边缘亮、中心透，比整块白底更像真实折射。
+            drawRect(
+                Brush.verticalGradient(
+                    listOf(
+                        Color.White.copy(alpha = if (dark) 0.12f else 0.20f),
+                        Color.Transparent,
+                        Color.White.copy(alpha = if (dark) 0.04f else 0.07f)
+                    )
+                )
+            )
+            if (tintLayer != Color.Transparent) drawRect(tintLayer)
+        },
+        onDrawFront = {
+            val outline = shape.createOutline(size, layoutDirection, this)
+            drawOutline(outline, edge, style = Stroke(width = 1.2.dp.toPx()))
+            drawOutline(outline, Color.White.copy(alpha = 0.09f), style = Stroke(width = 3.dp.toPx()))
+            drawOutline(outline, Color.Black.copy(alpha = if (dark) 0.0f else 0.05f), style = Stroke(width = 0.7.dp.toPx()))
+        },
+    )
+}
+
+/**
+ * 看图页专用玻璃：查看器是独立 Dialog，拿不到主窗口的 Backdrop，
+ * 只能用图片本身当 Haze 源。这里压低白底比例、加强边缘高光，
+ * 让底部操作条/更多卡在照片上仍像一块液体玻璃，而不是白塑料。
+ */
+@Composable
+fun Modifier.doukViewerGlass(
+    shape: RoundedCornerShape = DoukShapes.card,
+    haze: HazeState,
+    fillAlpha: Float = 0.36f,
+    dark: Boolean = false,
+    tint: Color = if (dark) Color.Black else Color.White
+): Modifier {
+    if (!DoukColors.glass) return background(DoukColors.cardLight, shape)
+    val blurStyle = remember(haze) {
+        HazeBlurStyle {
+            backgroundColor(Color.Transparent)
+            colorEffects(emptyList())
+            blurRadius((DoukColors.materialBlur * 2.2f).coerceIn(18f, 64f).dp)
+            noiseFactor(0f)
+        }
+    }
+    val veil = tint.copy(alpha = fillAlpha)
     return this
         .clip(shape)
-        .hazeEffect(
-            state = DoukColors.hazeState,
-            style = HazeStyle(
-                backgroundColor = Color.Transparent,
-                tints = emptyList(),
-                blurRadius = (DoukColors.materialBlur * 1.9f).coerceIn(0f, 60f).dp,
-                noiseFactor = 0f
-            )
+        .hazeBlur(
+            input = HazeInput.Sources(haze),
+            style = blurStyle
         )
-        .background(fill, shape)
-        // 主题色只染一点点，不破坏通透感
-        .background(DoukColors.accent.copy(alpha = if (dark) 0.05f else 0.04f), shape)
-        .drawWithCache {
-            // 玻璃反光边：左上角接近纯白（0.95），沿对角线往右下角一路淡到几乎透明。
-            // 不用均匀描边——那会变成一圈卡片边框；斜向渐变才像光从左上打过来时的折光。
-            val stroke = 1.5.dp.toPx()
-            val inset = stroke / 2f
-            val radius = androidx.compose.ui.geometry.CornerRadius(
-                ((size.height - stroke) / 2f).coerceAtLeast(0f)
-            )
-            val rim = Brush.linearGradient(
-                colorStops = arrayOf(
-                    // 左上角最亮 → 沿边往中间淡下去 → 到右下角再亮回来，模拟一块厚玻璃斜向受光时
-                    // 两个对角端点的高光，右上/左下两条边自然变浅
-                    0.00f to Color.White.copy(alpha = 0.95f),
-                    0.16f to Color.White.copy(alpha = 0.62f),
-                    0.38f to Color.White.copy(alpha = 0.24f),
-                    0.52f to Color.White.copy(alpha = 0.14f),
-                    0.68f to Color.White.copy(alpha = 0.30f),
-                    0.86f to Color.White.copy(alpha = 0.66f),
-                    1.00f to Color.White.copy(alpha = 0.92f)
-                ),
-                start = Offset(0f, 0f),
-                end = Offset(size.width, size.height)
-            )
-            onDrawWithContent {
-                drawContent()
-                // 上缘那层很淡的白，模拟玻璃顶部吃光；只在胶囊上半段出现，往下化开。
-                // 浅色页面里光靠一圈描边几乎看不见，加这层才有「玻璃」的厚度感。
-                drawRect(
-                    brush = Brush.verticalGradient(
-                        colorStops = arrayOf(
-                            0.00f to Color.White.copy(alpha = 0.34f),
-                            0.16f to Color.White.copy(alpha = 0.18f),
-                            0.38f to Color.White.copy(alpha = 0.06f),
-                            0.60f to Color.Transparent
-                        )
-                    ),
-                    size = androidx.compose.ui.geometry.Size(size.width, size.height)
+        .background(veil, shape)
+        .background(
+            Brush.verticalGradient(
+                listOf(
+                    Color.White.copy(alpha = 0.22f),
+                    Color.Transparent,
+                    Color.White.copy(alpha = 0.06f)
                 )
-                drawRoundRect(
-                    brush = rim,
-                    topLeft = Offset(inset, inset),
-                    size = androidx.compose.ui.geometry.Size(
-                        (size.width - stroke).coerceAtLeast(0f),
-                        (size.height - stroke).coerceAtLeast(0f)
-                    ),
-                    cornerRadius = radius,
-                    style = androidx.compose.ui.graphics.drawscope.Stroke(width = stroke)
+            ),
+            shape
+        )
+        .border(2.4.dp, Color.White.copy(alpha = 0.07f), shape)
+        .border(1.dp, Color.White.copy(alpha = 0.34f), shape)
+}
+
+/**
+ * 底部 Douk 栏：Backdrop 从页面内容纹理里取背景，做高斯模糊 + 边缘折射，
+ * 再铺一层浅色面纱保证图标文字对比度。
+ */
+@Composable
+fun Modifier.doukGlassDock(shape: RoundedCornerShape): Modifier {
+    if (!DoukColors.glass) return background(DoukColors.surface, shape)
+    val dark = DoukColors.isDark
+    val backdrop = LocalDoukBackdrop.current
+    val veil = if (dark) {
+        Color(0xFF20242C).copy(alpha = 0.38f)
+    } else {
+        Color(0xFFFBFCFE).copy(alpha = 0.46f)
+    }
+    val tint = DoukColors.accent.copy(alpha = if (dark) 0.04f else 0.03f)
+    val edge = Color.White.copy(alpha = if (dark) 0.16f else 0.22f)
+    return this.drawBackdrop(
+        backdrop = backdrop,
+        shape = { shape },
+        effects = {
+            vibrancy()
+            blur((DoukColors.materialBlur * 1.6f).coerceIn(0f, 64f).dp.toPx())
+            lens(
+                refractionHeight = 30.dp.toPx(),
+                refractionAmount = 46.dp.toPx(),
+                depthEffect = true,
+            )
+        },
+        highlight = {
+            Highlight.Default.copy(alpha = if (dark) 0.80f else 0.96f)
+        },
+        shadow = {
+            Shadow(
+                radius = 12.dp,
+                color = Color.Black.copy(alpha = if (dark) 0.22f else 0.12f),
+            )
+        },
+        onDrawSurface = {
+            drawRect(veil)
+            drawRect(tint)
+        },
+        onDrawFront = {
+            val outline = shape.createOutline(size, layoutDirection, this)
+            drawOutline(outline, edge, style = Stroke(width = 1.dp.toPx()))
+        },
+    )
+}
+
+/**
+ * 底栏观感的静态玻璃。
+ *
+ * 页面内容本身是 DoukOverlayHost 的 Backdrop 源，如果在源内部再调用
+ * doukGlassDock（drawBackdrop）就会递归采样自己，RenderThread 会栈溢出。
+ * 悬浮拍摄条、照片/相册切换卡都在源内部，所以用同样的厚面纱 + 高光 + 描边
+ * 做出底栏观感，但不做实时折射。
+ */
+@Composable
+fun Modifier.doukDockLook(shape: RoundedCornerShape): Modifier {
+    if (!DoukColors.glass) {
+        return shadow(12.dp, shape, clip = false)
+            .clip(shape)
+            .background(DoukColors.surface, shape)
+    }
+    val dark = DoukColors.isDark
+    val veil = if (dark) Color(0xFF20242C).copy(alpha = 0.38f) else Color(0xFFFBFCFE).copy(alpha = 0.46f)
+    val edge = Color.White.copy(alpha = if (dark) 0.16f else 0.55f)
+    return shadow(
+        elevation = 12.dp,
+        shape = shape,
+        clip = false,
+        ambientColor = Color(0x1A000000),
+        spotColor = Color(0x26000000)
+    )
+        .clip(shape)
+        .background(veil, shape)
+        .background(
+            Brush.verticalGradient(
+                listOf(
+                    Color.White.copy(alpha = if (dark) 0.10f else 0.22f),
+                    Color.Transparent,
+                    Color.White.copy(alpha = if (dark) 0.04f else 0.06f)
                 )
-            }
-        }
+            ),
+            shape
+        )
+        .border(1.dp, edge, shape)
 }
 
 /** 动效：曲线与时长成套，微交互 150ms、转场 250ms */

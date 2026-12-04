@@ -694,7 +694,7 @@ private fun LiveClipDialog(
         previewRef[0]?.setPlaying(previewPlaying)
     }
 
-    AlertDialog(
+    DoukAlertDialog(
         onDismissRequest = onDismiss,
         containerColor = Color(0xFF1B1D1B),
         titleContentColor = Color.White,
@@ -987,7 +987,7 @@ private fun ExportOptionsDialog(
     onDismiss: () -> Unit,
     onStart: () -> Unit
 ) {
-    AlertDialog(
+    DoukAlertDialog(
         onDismissRequest = onDismiss,
         containerColor = Color(0xFF1B1D1B),
         titleContentColor = Color.White,

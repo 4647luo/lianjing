@@ -1,4 +1,4 @@
-﻿package com.lutcamera.lutcamerapro.ui.douk
+package com.lutcamera.lutcamerapro.ui.douk
 
 import android.app.Activity
 import android.Manifest
@@ -106,7 +106,9 @@ import com.lutcamera.lutcamerapro.log.DoukPreset
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.util.zip.ZipInputStream
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -161,22 +163,30 @@ internal fun saveSupportQrToGallery(context: Context, bitmap: Bitmap): Boolean {
 /** 导入滤镜可归入的分类；内置滤镜固定「自带」。 */
 private val FILTER_CATEGORIES = listOf("未分类", "人像", "风光", "胶片", "黑白", "自定义")
 
+private fun resourceFlexible(file: File): Boolean {
+    val ext = file.extension.lowercase()
+    if (ext !in setOf("np3", "ncp", "np2")) return false
+    return runCatching { PictureControlCodec.isFlexibleColor(file.readBytes()) }.getOrDefault(false)
+}
+
 /**
- * 资源页的一组文件（LUT 或 滤镜）：每条带「通用 / 图片 / 视频」适用范围切换。
- * tick 只用来触发重组，分类与适用范围都落在 DoukPrefs。
+ * 资源页的一组文件（LUT 或 滤镜）。适用范围按类型固定：
+ * 滤镜只用于图片，LUT 可用于图片和视频，这里不再提供手选入口。
  */
 @Composable
 private fun ResourceGroup(
     title: String,
-    subtitle: String,
+    subtitle: String = "",
     files: List<File>,
     tick: Int,
-    onChange: () -> Unit,
-    onDelete: (File) -> Unit
+    onDelete: (File) -> Unit,
+    onRename: (File) -> Unit
 ) {
     Column(modifier = Modifier.fillMaxWidth()) {
         Text(title, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = DoukColors.textPrimary)
-        Text(subtitle, fontSize = 11.sp, color = DoukColors.textTertiary)
+        if (subtitle.isNotBlank()) {
+            Text(subtitle, fontSize = 11.sp, color = DoukColors.textTertiary)
+        }
         Spacer(modifier = Modifier.height(8.dp))
         if (files.isEmpty()) {
             SettingCard {
@@ -199,43 +209,32 @@ private fun ResourceGroup(
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text(f.name, fontSize = 14.sp, color = DoukColors.textPrimary)
-                            Text(
-                                DoukPrefs.readableSize(f.length()),
-                                fontSize = 11.sp,
-                                color = DoukColors.textSecondary
-                            )
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text(
+                                    DoukPrefs.readableSize(f.length()),
+                                    fontSize = 11.sp,
+                                    color = DoukColors.textSecondary
+                                )
+                                if (resourceFlexible(f)) {
+                                    Spacer(Modifier.width(8.dp))
+                                    Text(
+                                        "灵活颜色 · 曲线近似",
+                                        fontSize = 10.sp,
+                                        color = Color(0xFFC77A1E),
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(percent = 50))
+                                            .background(Color(0xFFFFEEDC))
+                                            .padding(horizontal = 8.dp, vertical = 3.dp)
+                                    )
+                                }
+                            }
+                        }
+                        TextButton(onClick = { onRename(f) }) {
+                            Text("重命名", fontSize = 12.sp, color = DoukColors.textSecondary)
                         }
                         TextButton(onClick = { onDelete(f) }) {
                             Text("删除", fontSize = 12.sp, color = DoukColors.textSecondary)
                         }
-                    }
-                    Spacer(modifier = Modifier.height(8.dp))
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        val use = DoukPrefs.resourceUse(f.name)
-                        RESOURCE_USES.forEach { u ->
-                            val on = use == u
-                            Text(
-                                when (u) {
-                                    "通用" -> "图片 + 视频"
-                                    "图片" -> "仅图片"
-                                    else -> "仅视频"
-                                },
-                                fontSize = 11.sp,
-                                color = if (on) Color(0xFFE08A2E) else DoukColors.textSecondary,
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(percent = 50))
-                                    .background(if (on) Color(0xFFFFEEDC) else DoukColors.surfaceMuted)
-                                    .clickable {
-                                        DoukPrefs.setResourceUse(f.name, u)
-                                        onChange()
-                                    }
-                                    .padding(horizontal = 10.dp, vertical = 6.dp)
-                            )
-                        }
-                        Spacer(modifier = Modifier.weight(1f))
                     }
                 }
             }
@@ -304,8 +303,6 @@ fun DoukSettingsScreen(state: DoukState) {
     var darkMode by remember { mutableStateOf(DoukPrefs.darkMode) }
     var themeColor by remember { mutableStateOf(DoukPrefs.themeColor) }
     var glass by remember { mutableStateOf(DoukPrefs.glassEffect) }
-    var materialAlpha by remember { mutableFloatStateOf(DoukPrefs.materialAlpha) }
-    var materialBlur by remember { mutableFloatStateOf(DoukPrefs.materialBlur) }
     var uiContrast by remember { mutableFloatStateOf(DoukPrefs.uiContrast) }
     var previewOnCapture by remember { mutableStateOf(DoukPrefs.capturePreview) }
     var photoPath by remember { mutableStateOf(DoukPrefs.cameraPhotoPath) }
@@ -315,6 +312,8 @@ fun DoukSettingsScreen(state: DoukState) {
     var lutBytes by remember { mutableStateOf(0L) }
     var filterFiles by remember { mutableStateOf(listOf<String>()) }
     var categoryTick by remember { mutableStateOf(0) }
+    var renameTarget by remember { mutableStateOf<File?>(null) }
+    var renameText by remember { mutableStateOf("") }
 
     // 目录扫描是 IO：首帧不要在主线程数文件，先给 0 再异步补上
     LaunchedEffect(Unit) {
@@ -359,38 +358,56 @@ fun DoukSettingsScreen(state: DoukState) {
         }
     }
 
-    // LUT / 滤镜导入：两个按钮分别限制后缀，避免把 NP3 当 LUT、把 cube 当滤镜
-    fun importResource(uri: Uri?, allowed: Set<String>, label: String) {
-        if (uri == null) return
-        val name = displayName(context, uri) ?: "resource-${System.currentTimeMillis()}.dat"
-        val ext = name.substringAfterLast('.', "").lowercase()
-        if (ext !in allowed) {
-            Toast.makeText(
-                context,
-                "$label 支持 ${allowed.joinToString(" / ") { ".$it" }}，这个文件是 .$ext",
-                Toast.LENGTH_LONG
-            ).show()
-            return
-        }
-        val dst = File(DoukPrefs.lutDir(context), name)
-        runCatching {
-            context.contentResolver.openInputStream(uri)?.use { input ->
-                dst.outputStream().use { output -> input.copyTo(output) }
-            } ?: error("读不到文件")
-        }.onSuccess {
-            lutCount = DoukPrefs.importedResources(context).size
-            lutBytes = DoukPrefs.dirSize(DoukPrefs.lutDir(context))
-            filterFiles = DoukPrefs.importedResources(context).map { it.name }
-            Toast.makeText(context, "已导入 $name", Toast.LENGTH_SHORT).show()
-        }.onFailure {
-            Toast.makeText(context, "导入失败：${it.message ?: "文件不可读"}", Toast.LENGTH_LONG).show()
+    // ===== 资源导入 =====
+    // 一个入口同时接 LUT / 尼康滤镜 / ZIP 压缩包，多选后按扩展名自动归类
+    val resourceScope = rememberCoroutineScope()
+    var resourceImporting by remember { mutableStateOf(false) }
+    var resourceTab by remember { mutableStateOf("LUT") }
+    // 导入完成后若有灵活颜色文件，用一张明确的提示卡说明“内存卡无损、应用导入有损”，
+    // 不再只靠一条会被底栏挡住的 Toast。
+    var flexibleImportTip by remember { mutableStateOf(0) }
+    // 同名文件先问一句：用户确认后才导入，且只保留两份、不覆盖旧文件。
+    var pendingResourceImport by remember { mutableStateOf<List<Uri>?>(null) }
+    var duplicateResourceNames by remember { mutableStateOf<List<String>>(emptyList()) }
+
+    fun refreshResourceState() {
+        lutCount = DoukPrefs.importedResources(context).size
+        lutBytes = DoukPrefs.dirSize(DoukPrefs.lutDir(context))
+        filterFiles = DoukPrefs.importedResources(context).map { it.name }
+    }
+
+    fun runResourceImport(uris: List<Uri>) {
+        resourceScope.launch {
+            resourceImporting = true
+            val result = withContext(Dispatchers.IO) { importResourceUris(context, uris) }
+            refreshResourceState()
+            resourceImporting = false
+            val msg = buildString {
+                append("已导入 ${result.imported} 个文件")
+                if (result.filtered > 0) append("，跳过 ${result.filtered} 个不支持的文件")
+                if (result.failed > 0) append("，${result.failed} 个失败")
+            }
+            Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+            if (result.flexible > 0) flexibleImportTip = result.flexible
         }
     }
-    val lutPicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
-        importResource(uri, setOf("cube", "3dl", "look"), "LUT")
-    }
-    val filterPicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
-        importResource(uri, setOf("np3", "ncp", "np2"), "滤镜")
+
+    val resourceImportLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris ->
+        if (uris.isEmpty()) return@rememberLauncherForActivityResult
+        resourceScope.launch {
+            resourceImporting = true
+            val duplicates = withContext(Dispatchers.IO) { resourceDuplicateNames(context, uris) }
+            if (duplicates.isNotEmpty()) {
+                // 先停在询问这一步，不写任何文件；用户点“继续导入”才真正落盘。
+                pendingResourceImport = uris
+                duplicateResourceNames = duplicates
+                resourceImporting = false
+                return@launch
+            }
+            runResourceImport(uris)
+        }
     }
 
     // ===== 预设导入 / 导出 =====
@@ -462,6 +479,63 @@ fun DoukSettingsScreen(state: DoukState) {
             }
             Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
         }
+    }
+
+    // 灵活颜色优化校准：导入完成就明确提示一次，避免用户以为 App 导入和内存卡导入等价。
+    if (flexibleImportTip > 0) {
+        DoukAlertDialog(
+            onDismissRequest = { flexibleImportTip = 0 },
+            title = { Text("灵活颜色仅内存卡无损") },
+            text = {
+                Text(
+                    "本次导入的 $flexibleImportTip 个优化校准文件含尼康灵活颜色（Flexible Color）。" +
+                        "这种文件只有把文件放进相机内存卡、在机身上导入，才能完整保留色彩配方；" +
+                        "通过 App 导入机身时只保留曲线与基础参数，效果会有一定损失。"
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = { flexibleImportTip = 0 }) {
+                    Text("知道了", color = DoukColors.accent)
+                }
+            }
+        )
+    }
+
+    // 同名文件导入确认：不覆盖旧文件，确认后新文件自动加 (2)、(3)。
+    val pendingImport = pendingResourceImport
+    if (pendingImport != null) {
+        val preview = duplicateResourceNames.take(3).joinToString("、")
+        val more = if (duplicateResourceNames.size > 3) " 等 ${duplicateResourceNames.size} 个" else ""
+        DoukAlertDialog(
+            onDismissRequest = {
+                pendingResourceImport = null
+                duplicateResourceNames = emptyList()
+            },
+            title = { Text("资源库已有同名文件") },
+            text = {
+                Text(
+                    "发现同名文件：$preview$more。\n\n" +
+                        "继续导入会保留两份：旧文件原样不动，新文件自动编号（如 名称 (2).np3）。"
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    pendingResourceImport = null
+                    duplicateResourceNames = emptyList()
+                    runResourceImport(pendingImport)
+                }) {
+                    Text("继续导入", color = DoukColors.accent)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = {
+                    pendingResourceImport = null
+                    duplicateResourceNames = emptyList()
+                }) {
+                    Text("取消", color = DoukColors.textSecondary)
+                }
+            }
+        )
     }
 
     if (aboutInfo != null) {
@@ -1129,9 +1203,19 @@ fun DoukSettingsScreen(state: DoukState) {
                     color = DoukColors.textSecondary
                 )
                 Spacer(modifier = Modifier.height(10.dp))
-                SheetPrimaryButton("导入 LUT 文件") { lutPicker.launch("*/*") }
-                Spacer(modifier = Modifier.height(10.dp))
-                SheetSecondaryButton("导入滤镜文件") { filterPicker.launch("*/*") }
+                // 一个按钮：既支持多选，也能直接选 ZIP，解包后按扩展名自动归类
+                SheetPrimaryButton(
+                    if (resourceImporting) "正在导入…" else "导入 LUT / 滤镜 / 压缩包"
+                ) {
+                    if (!resourceImporting) resourceImportLauncher.launch(arrayOf("*/*"))
+                }
+                Spacer(modifier = Modifier.height(8.dp))
+                Text(
+                    "提示：含灵活颜色（Flexible Color）的优化校准文件仅建议用相机内存卡导入机身，才能完整保留；通过 App 导入机身只有曲线近似，效果会有损失。",
+                    fontSize = 11.sp,
+                    lineHeight = 17.sp,
+                    color = Color(0xFFC77A1E)
+                )
                 Spacer(modifier = Modifier.height(20.dp))
                 if (files.isEmpty()) {
                     SettingCard {
@@ -1145,35 +1229,120 @@ fun DoukSettingsScreen(state: DoukState) {
                 } else {
                     val luts = files.filter { DoukPrefs.resourceKind(it.name) == "LUT" }
                     val looks = files.filter { DoukPrefs.resourceKind(it.name) == "滤镜" }
-                    ResourceGroup(
-                        title = "LUT 文件",
-                        subtitle = "监看 / 视频还原用，.cube / .3dl / .look",
-                        files = luts,
-                        tick = tick,
-                        onChange = { categoryTick += 1 },
-                        onDelete = { f ->
-                            f.delete()
-                            lutCount = DoukPrefs.importedResources(context).size
-                            lutBytes = DoukPrefs.dirSize(DoukPrefs.lutDir(context))
-                            filterFiles = DoukPrefs.importedResources(context).map { it.name }
-                        }
-                    )
-                    Spacer(modifier = Modifier.height(14.dp))
-                    ResourceGroup(
-                        title = "滤镜格式",
-                        subtitle = "图片风格用，尼康 Picture Control .NP3 / .NCP / .NP2",
-                        files = looks,
-                        tick = tick,
-                        onChange = { categoryTick += 1 },
-                        onDelete = { f ->
-                            f.delete()
-                            lutCount = DoukPrefs.importedResources(context).size
-                            lutBytes = DoukPrefs.dirSize(DoukPrefs.lutDir(context))
-                            filterFiles = DoukPrefs.importedResources(context).map { it.name }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        PcPill("LUT · ${luts.size}", active = resourceTab == "LUT") { resourceTab = "LUT" }
+                        PcPill("滤镜 · ${looks.size}", active = resourceTab == "滤镜") { resourceTab = "滤镜" }
+                    }
+                    Spacer(modifier = Modifier.height(12.dp))
+                    if (resourceTab == "LUT") {
+                        ResourceGroup(
+                            title = "LUT 文件",
+                            files = luts,
+                            tick = tick,
+                            onDelete = { f ->
+                                f.delete()
+                                refreshResourceState()
+                            },
+                            onRename = { f ->
+                                renameTarget = f
+                                renameText = f.nameWithoutExtension
+                            }
+                        )
+                    } else {
+                        ResourceGroup(
+                            title = "滤镜文件",
+                            files = looks,
+                            tick = tick,
+                            onDelete = { f ->
+                                f.delete()
+                                refreshResourceState()
+                            },
+                            onRename = { f ->
+                                renameTarget = f
+                                renameText = f.nameWithoutExtension
+                            }
+                        )
+                    }
+                }
+                Spacer(modifier = Modifier.height(30.dp))
+
+                // 资源重命名：只改主文件名，扩展名保持不变；分类/适用范围跟着文件一起迁移。
+                renameTarget?.let { oldFile ->
+                    DoukAlertDialog(
+                        onDismissRequest = { renameTarget = null },
+                        title = { Text("重命名") },
+                        text = {
+                            Column {
+                                OutlinedTextField(
+                                    value = renameText,
+                                    onValueChange = { renameText = it },
+                                    singleLine = true,
+                                    label = { Text("文件名") }
+                                )
+                                Spacer(modifier = Modifier.height(8.dp))
+                                Text(
+                                    if (oldFile.extension.isBlank()) "文件没有扩展名"
+                                    else "扩展名 .${oldFile.extension} 保持不变",
+                                    fontSize = 12.sp,
+                                    color = DoukColors.textSecondary
+                                )
+                            }
+                        },
+                        confirmButton = {
+                            TextButton(onClick = {
+                                val base = renameText.trim()
+                                val ext = oldFile.extension
+                                if (base.isBlank()) {
+                                    Toast.makeText(context, "文件名不能为空", Toast.LENGTH_SHORT).show()
+                                    return@TextButton
+                                }
+                                if (base.any { it in "/\\:*?\"<>|" } || base == "." || base == "..") {
+                                    Toast.makeText(context, "文件名不能包含路径符号", Toast.LENGTH_SHORT).show()
+                                    return@TextButton
+                                }
+                                val newName = if (ext.isBlank()) base else "$base.$ext"
+                                if (newName == oldFile.name) {
+                                    renameTarget = null
+                                    return@TextButton
+                                }
+                                val dst = File(oldFile.parentFile, newName)
+                                if (dst.exists()) {
+                                    Toast.makeText(context, "已经有同名文件：$newName", Toast.LENGTH_LONG).show()
+                                    return@TextButton
+                                }
+                                val renamed = runCatching {
+                                    if (oldFile.renameTo(dst)) {
+                                        true
+                                    } else {
+                                        oldFile.copyTo(dst, overwrite = false)
+                                        oldFile.delete()
+                                    }
+                                }.onFailure { e ->
+                                    DoukLog.e("Resources", "RENAME_FAIL", "old" to oldFile.name,
+                                        "new" to newName, "error" to (e.message ?: e::class.java.simpleName))
+                                }.getOrDefault(false)
+                                if (!renamed) {
+                                    Toast.makeText(context, "重命名失败：文件可能正被占用", Toast.LENGTH_LONG).show()
+                                    return@TextButton
+                                }
+                                DoukLog.i("Resources", "RENAME_OK", "old" to oldFile.name, "new" to newName)
+                                DoukPrefs.renameResourceMetadata(oldFile.name, newName)
+                                lutCount = DoukPrefs.importedResources(context).size
+                                lutBytes = DoukPrefs.dirSize(DoukPrefs.lutDir(context))
+                                filterFiles = DoukPrefs.importedResources(context).map { it.name }
+                                categoryTick += 1
+                                renameTarget = null
+                                Toast.makeText(context, "已重命名为 $newName", Toast.LENGTH_SHORT).show()
+                            }) { Text("保存", color = DoukColors.accent) }
+                        },
+                        dismissButton = {
+                            TextButton(onClick = { renameTarget = null }) { Text("取消") }
                         }
                     )
                 }
-                Spacer(modifier = Modifier.height(30.dp))
             }
 
             // ===== GPS 数据导入 =====
@@ -1217,46 +1386,10 @@ fun DoukSettingsScreen(state: DoukState) {
             // ===== 外观设置（悬浮 Douk 栏已按要求去掉） =====
             "appearance" -> SettingsSubPage(title = "外观设置", onBack = back) {
                 SettingCard {
-                    SettingSwitchRow("高级材质", "卡片磨砂玻璃 + 底栏真实模糊（可调）", glass) {
+                    SettingSwitchRow("高级材质", "卡片磨砂玻璃 + 底栏真实模糊", glass) {
                         glass = it
                         DoukPrefs.glassEffect = it
                         DoukColors.applyGlass(it)
-                    }
-                    if (glass) {
-                        SettingDivider()
-                        Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp)) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween
-                            ) {
-                                Text("模糊强度", fontSize = 14.sp, color = DoukColors.textPrimary)
-                                Text(
-                                    "${materialBlur.roundToInt()} dp",
-                                    fontSize = 13.sp,
-                                    color = DoukColors.textSecondary
-                                )
-                            }
-                            Slider(
-                                value = materialBlur,
-                                onValueChange = {
-                                    materialBlur = it
-                                    DoukPrefs.materialBlur = it
-                                    DoukColors.applyMaterial(materialAlpha, it)
-                                },
-                                valueRange = 0f..40f,
-                                colors = SliderDefaults.colors(
-                                    thumbColor = DoukColors.accent,
-                                    activeTrackColor = DoukColors.accent
-                                )
-                            )
-                            Text(
-                                "卡片底固定为浅色 60% 不透明度，这里只调背后的模糊半径："
-                                    + "数值越大，卡片后面的文字和图标糊得越彻底（默认 24dp）。",
-                                fontSize = 12.sp,
-                                lineHeight = 18.sp,
-                                color = DoukColors.textSecondary
-                            )
-                        }
                     }
                     SettingDivider()
                     SettingRow(
@@ -1774,19 +1907,12 @@ fun DoukSettingsScreen(state: DoukState) {
                     }
                 }
                 Spacer(modifier = Modifier.height(18.dp))
-                Text(
-                    "尼康相机同一时间只允许一路连接：连上 Wi-Fi / USB 后蓝牙 GPS 要单独连，不会自动占用。"
-                        + "两张卡片可以分别隐藏，隐藏不等于断开连接。",
-                    fontSize = 12.sp,
-                    color = DoukColors.textSecondary
-                )
-                Spacer(modifier = Modifier.height(18.dp))
                 Text("连接过的设备", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = DoukColors.textPrimary)
                 Spacer(modifier = Modifier.height(8.dp))
                 if (bleKnown.isEmpty()) {
                     SettingCard {
                         Text(
-                            "还没有蓝牙连接记录。去设备页的「蓝牙 GPS 推送」卡片连一次，成功后会自动记在这里。",
+                            "还没有蓝牙连接记录。",
                             fontSize = 12.sp,
                             color = DoukColors.textSecondary,
                             modifier = Modifier.padding(16.dp)
@@ -1828,12 +1954,6 @@ fun DoukSettingsScreen(state: DoukState) {
                         }
                     }
                 }
-                Spacer(modifier = Modifier.height(12.dp))
-                Text(
-                    "相机蓝牙地址每次开机都会变，所以按广播名认设备；点「连接」后 App 会自己扫到那台再握手。",
-                    fontSize = 11.sp,
-                    color = DoukColors.textTertiary
-                )
                 Spacer(modifier = Modifier.height(30.dp))
             }
         }
@@ -1871,12 +1991,19 @@ fun DoukSettingsScreen(state: DoukState) {
             SettingCard {
                 SettingSwitchRow(
                     title = "自动连接",
-                    subtitle = "打开后扫描到的相机自动匹配连接，无需手动选择",
+                    subtitle = "打开后自动连接已经匹配的相机",
                     checked = autoConnect,
                     onCheckedChange = {
                         autoConnect = it
                         DoukPrefs.autoConnectKnown = it
                     }
+                )
+                SettingDivider()
+                SettingSwitchRow(
+                    title = "省电模式",
+                    subtitle = "打开后减少应用发送频率",
+                    checked = state.powerSaveMode,
+                    onCheckedChange = { state.updatePowerSaveMode(it) }
                 )
                 SettingDivider()
                 SettingRow(
@@ -1930,13 +2057,13 @@ fun DoukSettingsScreen(state: DoukState) {
                 SettingDivider()
                 SettingRow(
                     title = "下载格式",
-                    subtitle = "按所选格式从相机下载",
-                    value = saveFormat
+                    subtitle = "在图库选择保存的格式",
+                    value = DoukPrefs.normalizedSaveFormat
                 ) {
                     pick = ValuePick(
                         "下载格式",
-                        listOf("JPG", "RAW", "JPG + RAW", "全部格式"),
-                        DoukPrefs.saveFormat
+                        DoukPrefs.saveFormatOptions,
+                        DoukPrefs.normalizedSaveFormat
                     ) { v -> saveFormat = v; DoukPrefs.saveFormat = v }
                 }
             }
@@ -1947,7 +2074,7 @@ fun DoukSettingsScreen(state: DoukState) {
             SettingCard {
                 SettingRow(
                     title = "优化校准",
-                    subtitle = "滤镜、NP3 文件或照片影调 → 写进机身 C-1 ~ C-9",
+                    subtitle = "滤镜文件导入相机",
                     value = when {
                         !state.isConnected -> "需连接相机"
                         state.vm.picCtrlSlotInfos.isEmpty() -> "未读取"
@@ -2060,14 +2187,6 @@ fun DoukSettingsScreen(state: DoukState) {
                 SettingDivider()
                 SettingRow("外观设置", "$themeColor · $darkMode", null) { subPage = "appearance" }
                 SettingDivider()
-                SettingRow(
-                    title = "后台保活",
-                    subtitle = "前台服务保持连接；只在握手、GPS 推送和传输时短暂唤醒，默认不申请白名单",
-                    value = if (DoukBleKeepAliveService.isBatteryOptimizationIgnored(context)) "无限制" else "去设置"
-                ) {
-                    DoukBleKeepAliveService.requestIgnoreBatteryOptimizations(context)
-                }
-                SettingDivider()
                 SettingRow("储存空间", "查看占用与预设", null) {
                     subPage = "storage"
                 }
@@ -2077,11 +2196,19 @@ fun DoukSettingsScreen(state: DoukState) {
                     subtitle = if (photoPath.isBlank()) "点按选择设备页封面" else "点按可更换或删除",
                     onClick = { showPhotoSheet = true }
                 )
+                SettingDivider()
+                SettingRow(
+                    title = "设置应用省电策略",
+                    subtitle = "前后台服务不断联",
+                    value = if (DoukBleKeepAliveService.isBatteryOptimizationIgnored(context)) "无限制" else "去设置"
+                ) {
+                    DoukBleKeepAliveService.requestIgnoreBatteryOptimizations(context)
+                }
             }
 
             // 设备图片：点开这一行先给出「选择图片 / 删除图片」两个动作
             if (showPhotoSheet) {
-                AlertDialog(
+                DoukAlertDialog(
                     onDismissRequest = { showPhotoSheet = false },
                     title = { Text("设备页封面") },
                     text = {
@@ -2106,7 +2233,7 @@ fun DoukSettingsScreen(state: DoukState) {
 
             // 删除设备页图片：二次确认后再清文件与偏好，设备页立即回到默认占位
             if (showPhotoDelete) {
-                AlertDialog(
+                DoukAlertDialog(
                     onDismissRequest = { showPhotoDelete = false },
                     title = { Text("删除设备页封面") },
                     text = { Text("删除后设备页会回到默认占位图，之后仍可从相册重新选一张封面。") },
@@ -2563,8 +2690,8 @@ private val OPEN_SOURCE_LINES = listOf(
     "2. LibRaw-CMake：BSD-3-Clause，用于把 LibRaw 接入 CMake 构建；源码位于 app/src/main/cpp/libraw-cmake。",
     "",
     "三、Android、界面与图像组件",
-    "1. AndroidX Core KTX、Lifecycle、Activity Compose、Navigation Compose、ExifInterface、DocumentFile、Jetpack Compose（BOM 2024.12.01）：Apache-2.0。",
-    "2. Coil 2.6.0、Telephoto 0.13.0、Haze 1.2.0、Material Icons Extended：Apache-2.0；均以 Gradle 依赖方式引用，未修改其源码。",
+    "1. AndroidX Core KTX、Lifecycle、Activity Compose、Navigation Compose、ExifInterface、DocumentFile、Jetpack Compose（BOM 2026.09.00）：Apache-2.0。",
+    "2. Coil 2.6.0、Telephoto 0.13.0、Haze 2.1.0、Backdrop 2.0.1（Kyant0/AndroidLiquidGlass）、Material Icons Extended：Apache-2.0；均以 Gradle 依赖方式引用，未修改其源码。",
     "",
     "四、网络与基础组件",
     "OkHttp 4.12.0、Gson 2.10.1、Timber 5.0.1、xLog 1.11.0、ACRA 5.11.4：Apache-2.0，以 Gradle 依赖方式引用。",
@@ -2698,6 +2825,203 @@ private fun accentOf(name: String): Color = when (name) {
     else -> Color(0xFFFF6900)
 }
 
+internal data class ResourceImportResult(
+    val imported: Int = 0,
+    val filtered: Int = 0,
+    val failed: Int = 0,
+    val flexible: Int = 0
+)
+
+private val RESOURCE_EXTS = setOf("cube", "3dl", "look", "np3", "ncp", "np2")
+private const val RESOURCE_MAX_BYTES = 64L * 1024 * 1024
+
+/** 一次处理多选：普通文件直接落盘，ZIP 解包后逐个按扩展名归类；同名文件自动加序号，不覆盖旧的。 */
+internal fun importResourceUris(context: Context, uris: List<Uri>): ResourceImportResult {
+    val dir = DoukPrefs.lutDir(context)
+    var imported = 0
+    var filtered = 0
+    var failed = 0
+    var flexible = 0
+
+    fun deliver(name: String, bytes: ByteArray) {
+        val ext = name.substringAfterLast('.', "").lowercase()
+        if (ext !in RESOURCE_EXTS) {
+            filtered++
+            return
+        }
+        val safeName = name.substringAfterLast('/').substringAfterLast('\\')
+        if (safeName.isBlank()) {
+            filtered++
+            return
+        }
+        val dst = uniqueResourceFile(dir, safeName)
+        runCatching { dst.outputStream().use { it.write(bytes) } }
+            .onSuccess {
+                imported++
+                if (ext in setOf("np3", "ncp", "np2") &&
+                    runCatching { PictureControlCodec.isFlexibleColor(bytes) }.getOrDefault(false)
+                ) {
+                    flexible++
+                }
+            }
+            .onFailure { failed++ }
+    }
+
+    fun copyUri(uri: Uri, name: String) {
+        val ext = name.substringAfterLast('.', "").lowercase()
+        if (ext !in RESOURCE_EXTS) {
+            filtered++
+            return
+        }
+        val dst = uniqueResourceFile(dir, name)
+        val ok = runCatching {
+            context.contentResolver.openInputStream(uri)?.use { input ->
+                dst.outputStream().use { output ->
+                    val buf = ByteArray(8192)
+                    var total = 0L
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n <= 0) break
+                        total += n
+                        if (total > RESOURCE_MAX_BYTES) error("文件超过 64MB")
+                        output.write(buf, 0, n)
+                    }
+                }
+            } ?: error("读不到文件")
+        }.isSuccess
+        if (ok) {
+            imported++
+            if (ext in setOf("np3", "ncp", "np2") &&
+                runCatching { PictureControlCodec.isFlexibleColor(dst.readBytes()) }.getOrDefault(false)
+            ) {
+                flexible++
+            }
+        } else {
+            failed++
+        }
+    }
+
+    uris.forEach { uri ->
+        // content:// 走 DISPLAY_NAME；file:// 或取不到时退回 URI 末段，避免丢原文件名。
+        val uriLeaf = uri.lastPathSegment
+            ?.substringAfterLast('/')
+            ?.takeIf { it.contains('.') }
+        val rawName = displayName(context, uri) ?: uriLeaf
+            ?: "resource-${System.currentTimeMillis()}"
+        val declaredExt = rawName.substringAfterLast('.', "").lowercase()
+        // 分享进来的 URI 常常没有扩展名（聊天软件、文件管理器），按文件头补判。
+        val sniffedExt = if (declaredExt in RESOURCE_EXTS) null else sniffResourceExt(context, uri)
+        val ext = if (declaredExt in RESOURCE_EXTS) declaredExt else (sniffedExt ?: declaredExt)
+        val name = if (declaredExt in RESOURCE_EXTS) {
+            rawName
+        } else {
+            rawName.substringBeforeLast('.', rawName) + ".$ext"
+        }
+        if (ext == "zip") {
+            runCatching {
+                context.contentResolver.openInputStream(uri)?.use { raw ->
+                    ZipInputStream(raw).use { zip ->
+                        while (true) {
+                            val entry = zip.nextEntry ?: break
+                            if (entry.isDirectory) continue
+                            val entryName = entry.name.substringAfterLast('/').substringAfterLast('\\')
+                            if (entryName.isBlank() || entryName.startsWith(".") ||
+                                entry.name.contains("__MACOSX")
+                            ) {
+                                continue
+                            }
+                            val entryExt = entryName.substringAfterLast('.', "").lowercase()
+                            if (entryExt !in RESOURCE_EXTS) {
+                                filtered++
+                                continue
+                            }
+                            val out = ByteArrayOutputStream()
+                            val buf = ByteArray(8192)
+                            var total = 0L
+                            while (true) {
+                                val n = zip.read(buf)
+                                if (n <= 0) break
+                                total += n
+                                if (total > RESOURCE_MAX_BYTES) error("压缩包内文件超过 64MB")
+                                out.write(buf, 0, n)
+                            }
+                            deliver(entryName, out.toByteArray())
+                        }
+                    }
+                } ?: error("读不到压缩包")
+            }.onFailure { failed++ }
+        } else {
+            copyUri(uri, name)
+        }
+    }
+    return ResourceImportResult(imported, filtered, failed, flexible)
+}
+
+/** 只做“导入前体检”：找出资源库里已经存在的同名文件，不做任何写入。
+ *
+ * 支持普通文件、无扩展名分享文件与 ZIP 内的条目；同名只按完整文件名判断，
+ * 已有「名称 (2).np3」但根名不存在时不算冲突。
+ */
+internal fun resourceDuplicateNames(context: Context, uris: List<Uri>): List<String> {
+    val dir = DoukPrefs.lutDir(context)
+    val hits = LinkedHashSet<String>()
+
+    fun check(name: String) {
+        val safeName = name.substringAfterLast('/').substringAfterLast('\\')
+        if (safeName.isBlank()) return
+        val ext = safeName.substringAfterLast('.', "").lowercase()
+        if (ext !in RESOURCE_EXTS) return
+        if (File(dir, safeName).exists()) hits += safeName
+    }
+
+    uris.forEach { uri ->
+        val uriLeaf = uri.lastPathSegment
+            ?.substringAfterLast('/')
+            ?.takeIf { it.contains('.') }
+        val rawName = displayName(context, uri) ?: uriLeaf
+            ?: "resource-${System.currentTimeMillis()}"
+        val declaredExt = rawName.substringAfterLast('.', "").lowercase()
+        val ext = if (declaredExt in RESOURCE_EXTS || declaredExt == "zip") declaredExt
+        else sniffResourceExt(context, uri) ?: declaredExt
+        if (ext == "zip") {
+            runCatching {
+                context.contentResolver.openInputStream(uri)?.use { raw ->
+                    ZipInputStream(raw).use { zip ->
+                        while (true) {
+                            val entry = zip.nextEntry ?: break
+                            if (entry.isDirectory) continue
+                            val entryName = entry.name.substringAfterLast('/').substringAfterLast('\\')
+                            if (entryName.isBlank() || entryName.startsWith(".") ||
+                                entry.name.contains("__MACOSX")
+                            ) {
+                                continue
+                            }
+                            check(entryName)
+                        }
+                    }
+                }
+            }
+        } else {
+            val name = if (declaredExt in RESOURCE_EXTS) rawName
+            else rawName.substringBeforeLast('.', rawName) + ".$ext"
+            check(name)
+        }
+    }
+    return hits.toList()
+}
+
+private fun uniqueResourceFile(dir: File, name: String): File {
+    val base = name.substringBeforeLast('.', name)
+    val ext = name.substringAfterLast('.', "")
+    var candidate = File(dir, name)
+    var index = 2
+    while (candidate.exists()) {
+        candidate = File(dir, if (ext.isBlank()) "$base ($index)" else "$base ($index).$ext")
+        index++
+    }
+    return candidate
+}
+
 private fun displayName(context: Context, uri: Uri): String? =
     context.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
         if (cursor.moveToFirst()) {
@@ -2705,6 +3029,30 @@ private fun displayName(context: Context, uri: Uri): String? =
             if (index >= 0) cursor.getString(index) else null
         } else null
     }
+
+/**
+ * 分享 URI 没有扩展名时，用文件头猜类型。
+ * 尼康 NP2/NP3/NCP 都以 ASCII "NCP" 开头，ZIP 是 "PK"，cube 常见 "LUT_3D_SIZE"。
+ */
+private fun sniffResourceExt(context: Context, uri: Uri): String? = runCatching {
+    context.contentResolver.openInputStream(uri)?.use { input ->
+        val head = ByteArray(12)
+        val n = input.read(head)
+        if (n >= 3 && head[0].toInt() == 'N'.code && head[1].toInt() == 'C'.code &&
+            head[2].toInt() == 'P'.code
+        ) {
+            "np3"
+        } else if (n >= 2 && head[0].toInt() == 'P'.code && head[1].toInt() == 'K'.code) {
+            "zip"
+        } else if (n >= 4 && head[0].toInt() == 'L'.code && head[1].toInt() == 'U'.code &&
+            head[2].toInt() == 'T'.code
+        ) {
+            "cube"
+        } else {
+            null
+        }
+    }
+}.getOrNull()
 
 /** 反馈邮件标题：把问题摘要塞进标题，部分邮件客户端不预填正文时也能一眼看到问题。 */
 private fun feedbackSubject(issue: String): String {
@@ -2798,6 +3146,7 @@ private fun GpsPanel(
     onBack: () -> Unit
 ) {
     val context = LocalContext.current
+    val blePhase by ble.phase.collectAsState()
     val sp = remember { context.getSharedPreferences("douk_nikon_ble", Context.MODE_PRIVATE) }
     var importAttach by remember { mutableStateOf(DoukPrefs.gpsAttachImport) }
     var choosePlace by remember { mutableStateOf(DoukPrefs.gpsChoosePlaceOnImport) }
@@ -2993,6 +3342,28 @@ private fun GpsPanel(
                 }
             }
             SettingDivider()
+            SettingSwitchRow(
+                "同时校准相机时间",
+                "连接后校一次，之后每 30 分钟校一次；关掉只写 GPS，不再每包发 0x952A",
+                ptpSyncTime,
+                enabled = ptpAttach
+            ) {
+                ptpSyncTime = it
+                vm.setPtpGpsSyncTime(it)
+            }
+            if (ptpAttach) {
+                SettingDivider()
+                SettingRow(
+                    "立即推送一次",
+                    if (ptpSyncTime) "手动触发一轮 GPS 写入；距离上次校时满 30 分钟才会先校时"
+                    else "手动触发一轮 GPS 写入（校时已关闭）；自动推送暂停后也可用它恢复",
+                    if (vm.isConnected) "立即" else "需连接",
+                    enabled = vm.isConnected
+                ) { vm.pushPtpGpsNow() }
+            }
+            // 推送结果统一放在「立即推送一次」下面：用户先操作，再往下看时间/精度/海拔，
+            // 不用在开关和按钮之间来回找。
+            SettingDivider()
             Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)) {
                 SettingInfoRow("推送时间", ptpLastPushText)
                 SettingInfoRow("定位精度", ptpAccuracyText)
@@ -3019,26 +3390,6 @@ private fun GpsPanel(
                     )
                 }
             }
-            SettingDivider()
-            SettingSwitchRow(
-                "同时校准相机时间",
-                "连接后校一次，之后每 30 分钟校一次；关掉只写 GPS，不再每包发 0x952A",
-                ptpSyncTime,
-                enabled = ptpAttach
-            ) {
-                ptpSyncTime = it
-                vm.setPtpGpsSyncTime(it)
-            }
-            if (ptpAttach) {
-                SettingDivider()
-                SettingRow(
-                    "立即推送一次",
-                    if (ptpSyncTime) "手动触发一轮 GPS 写入；距离上次校时满 30 分钟才会先校时"
-                    else "手动触发一轮 GPS 写入（校时已关闭）；自动推送暂停后也可用它恢复",
-                    if (vm.isConnected) "立即" else "需连接",
-                    enabled = vm.isConnected
-                ) { vm.pushPtpGpsNow() }
-            }
         }
 
         Spacer(modifier = Modifier.height(18.dp))
@@ -3057,9 +3408,9 @@ private fun GpsPanel(
             SettingRow(
                 "立即推送一次",
                 "把手机当前定位通过蓝牙写入相机",
-                if (ble.phase.value == com.lutcamera.lutcamerapro.network.nikon.ble.BleGpsClient.Phase.READY)
+                if (blePhase == com.lutcamera.lutcamerapro.network.nikon.ble.BleGpsClient.Phase.READY)
                     "立即" else "连接后",
-                enabled = ble.phase.value == com.lutcamera.lutcamerapro.network.nikon.ble.BleGpsClient.Phase.READY
+                enabled = blePhase == com.lutcamera.lutcamerapro.network.nikon.ble.BleGpsClient.Phase.READY
             ) {
                 val queued = ble.pushLocationNow()
                 Toast.makeText(
@@ -3514,7 +3865,7 @@ private fun FeedbackPanel(
     }
 
     if (showSaveDialog) {
-        AlertDialog(
+        DoukAlertDialog(
             onDismissRequest = { showSaveDialog = false },
             title = { Text("保存诊断日志", color = DoukColors.textPrimary) },
             text = {
@@ -3556,7 +3907,7 @@ private fun FeedbackPanel(
     }
 
     if (showMailDialog) {
-        AlertDialog(
+        DoukAlertDialog(
             onDismissRequest = { showMailDialog = false },
             title = { Text("发送反馈邮件", color = DoukColors.textPrimary) },
             text = {
@@ -3727,11 +4078,11 @@ private fun AboutPanel(
 
             Spacer(modifier = Modifier.height(18.dp))
             SettingCard {
+                SettingRow("支持作者", "扫码赞赏") { onDonate() }
+                SettingDivider()
                 SettingRow("检查更新", "从 GitHub 检查最新版本") { onCheckUpdate() }
                 SettingDivider()
                 SettingRow("更新日志", "只看当前版本及以后") { onChangelog() }
-                SettingDivider()
-                SettingRow("语言设置", "中文 / English", language) { onLanguage() }
                 SettingDivider()
                 SettingRow("反馈与建议", "保存日志或发邮件给作者") { onFeedback() }
                 SettingDivider()
@@ -3740,8 +4091,6 @@ private fun AboutPanel(
                 SettingRow("权限说明", "各功能需要的系统权限") { showPermission = true }
                 SettingDivider()
                 SettingRow("开源许可", "第三方组件、许可证与源码地址") { showLicenses = true }
-                SettingDivider()
-                SettingRow("支持作者", "扫码赞赏") { onDonate() }
             }
             Spacer(modifier = Modifier.height(30.dp))
         }
@@ -3764,7 +4113,7 @@ private fun PhotoSheetAction(label: String, tint: Color, onClick: () -> Unit) {
 
 @Composable
 private fun InfoDialog(title: String, lines: List<String>, onClose: () -> Unit) {
-    AlertDialog(
+    DoukAlertDialog(
         onDismissRequest = onClose,
         confirmButton = { TextButton(onClick = onClose) { Text("知道了") } },
         title = { Text(title) },

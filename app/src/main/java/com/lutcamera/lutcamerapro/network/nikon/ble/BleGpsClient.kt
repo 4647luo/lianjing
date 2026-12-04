@@ -37,6 +37,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -225,6 +226,7 @@ class BleGpsClient(private val context: Context) {
     val controllerName = _controllerName.asStateFlow()
 
     private var scanCallback: ScanCallback? = null
+    private var scanTimeoutJob: Job? = null
     private var gatt: BluetoothGatt? = null
     private var targetDevice: BluetoothDevice? = null
     private var lastDeviceAddress: String? = null
@@ -674,6 +676,9 @@ class BleGpsClient(private val context: Context) {
 
 
     fun startScan(autoConnect: Boolean = false) {
+        // 每次进入扫描入口先清掉上一次的 12 秒提示，避免提前重扫时旧计时器误报。
+        scanTimeoutJob?.cancel()
+        scanTimeoutJob = null
         // 「立即推送 GPS」只允许这一次扫描穿过 Wi‑Fi 门禁，用完立刻复位，避免后台长期扫描。
         val allowWifiOnce = allowScanDuringWifi
         allowScanDuringWifi = false
@@ -732,7 +737,8 @@ class BleGpsClient(private val context: Context) {
             fail("启动扫描异常：${e.message}")
         }
         // 12 秒内一个尼康广播都没收到时给出可执行的提示：相机要在「连接至智能设备」的配对屏上才会开蓝牙广播
-        scope.launch {
+        scanTimeoutJob?.cancel()
+        scanTimeoutJob = scope.launch {
             delay(12_000)
             if (_phase.value == Phase.SCANNING && _cameras.value.isEmpty()) {
                 log("扫描结束：没有收到任何相机蓝牙广播")
@@ -797,6 +803,8 @@ class BleGpsClient(private val context: Context) {
     }
 
     fun stopScan() {
+        scanTimeoutJob?.cancel()
+        scanTimeoutJob = null
         val callback = scanCallback
         scanCallback = null
         callback?.let { cb ->
@@ -2124,6 +2132,8 @@ class BleGpsClient(private val context: Context) {
 
     fun dispose() {
         disconnect()
+        scanTimeoutJob?.cancel()
+        scanTimeoutJob = null
         bondReceiver?.let {
             try {
                 context.unregisterReceiver(it)
@@ -2131,6 +2141,7 @@ class BleGpsClient(private val context: Context) {
             }
             bondReceiver = null
         }
+        scope.cancel()
     }
 
     // ---------------------------------------------------------------- 辅助

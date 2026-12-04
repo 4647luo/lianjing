@@ -38,9 +38,8 @@ internal data class FilterEntry(
     val forVideo: Boolean get() = use != "图片"
 }
 
-/** 资源页与分类页共用的两组标签。 */
+/** 资源页与分类页共用的类型标签。 */
 internal val RESOURCE_KINDS = listOf("LUT", "滤镜")
-internal val RESOURCE_USES = listOf("通用", "图片", "视频")
 
 /** 颜色 LUT，按 0..1 的三线性插值取色，供 .cube / .3dl / 尼康预设共用。 */
 internal class Lut3D(val size: Int, val data: FloatArray) {
@@ -142,7 +141,7 @@ internal object FilterLibrary {
     private val fileCache = LinkedHashMap<String, CachedLut>()
     private var builtInCache: Pair<Map<String, Lut3D>, List<FilterEntry>>? = null
     private const val LUT_DISK_MAGIC = 0x4C555432
-    private const val LUT_DISK_VERSION = 1
+    private const val LUT_DISK_VERSION = 3
     private const val MAX_LUT_FILE_BYTES = 32L * 1024 * 1024
     private const val MAX_LUT_GRID = 128
     private const val MAX_LUT_VALUES = MAX_LUT_GRID * MAX_LUT_GRID * MAX_LUT_GRID * 3
@@ -530,30 +529,33 @@ internal object FilterLibrary {
     }
 
     /**
-     * 尼康 Picture Control（NP3/NCP/NP2）。字段来自公开的
-     * nikon-flexible-color-picture-control 解析约定：
-     * magic NCP，名称 24..43，对比度 272、高光 282、阴影 292、白 302、
-     * 黑 312、饱和度 322，均为 byte-128；曲线 257 个 BE u16 从 460 开始。
-     * 这里把字段还原成一条等效 3D LUT，不伪造尼康原厂数据。
+     * 尼康 Picture Control（NP3/NCP/NP2）。统一走 [PictureControlCodec]：
+     * 638 字节 NCP 的曲线在 0x7C，NP3 的曲线在 392/460；354 等错位字段不再直接当参数，
+     * 否则所有 638 NCP 的预览都会变成错曲线。
      */
     private fun parseNikon(file: File): Lut3D? {
-        if (file.length() !in 340..MAX_LUT_FILE_BYTES) return null
+        if (file.length() > PictureControlCodec.MAX_NIKON_FILE_BYTES.toLong()) return null
         val buf = file.readBytes()
-        if (buf.size < 340) return null
-        if (buf[0] != 'N'.code.toByte() || buf[1] != 'C'.code.toByte() || buf[2] != 'P'.code.toByte()) {
-            return null
+        val pc = PictureControlCodec.fromNikonBytes(
+            buf, file.nameWithoutExtension, false, allowFlexible = true
+        ) ?: return null
+        // Flexible Color：曲线、Color Blender、Color Grading 全部烘进 3D LUT，
+        // 编辑器和缩略图都走同一条 GPU/CPU 滤镜链，不再只拿一条近似曲线。
+        pc.flexible?.let { return it.toLut(33) }
+        // buildNikonLut 的 tone 表按 257 点访问，最后一点复用曲线末端，避免越界。
+        val tone = IntArray(257) { i ->
+            (pc.curve[i.coerceAtMost(255)].coerceIn(0f, 1f) * 65535f).toInt()
         }
-        val contrast = (buf[272].toInt() and 0xFF) - 128
-        val highlights = (buf[282].toInt() and 0xFF) - 128
-        val shadows = (buf[292].toInt() and 0xFF) - 128
-        val white = (buf[302].toInt() and 0xFF) - 128
-        val black = (buf[312].toInt() and 0xFF) - 128
-        val saturation = (buf[322].toInt() and 0xFF) - 128
-
-        // 旧版 NCP 的曲线块偏移不固定，先只用已确认的对比度/饱和度/明暗字段，
-        // 避免把错位的字节当成曲线导致整张图发黑。
-        val tone: IntArray? = null
-        return buildNikonLut(contrast, saturation, highlights, shadows, white, black, tone)
+        // 曲线已经承载对比度/明暗；这里只叠加 614 配方里的饱和度，与写机身的配方保持一致。
+        return buildNikonLut(
+            contrast = 0,
+            saturation = (pc.params.saturation * 33f).roundToInt(),
+            highlights = 0,
+            shadows = 0,
+            white = 0,
+            black = 0,
+            tone = tone
+        )
     }
 
     private fun buildNikonLut(

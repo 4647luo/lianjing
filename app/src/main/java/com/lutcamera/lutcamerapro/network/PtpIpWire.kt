@@ -43,6 +43,63 @@ internal object PtpIpWire {
         }
     }
 
+    /**
+     * 排干命令通道上迟到的事务尾巴，必须按 PTP/IP 包头整包读取/跳过。
+     *
+     * 不能直接 input.read(buf) 把字节读走：一次 read 可能只取走半个包，剩下的半个包
+     * 会被下一条命令当成包头，读出 0x7BCFA931 这类“包长”，命令流从此错位。
+     * 这里先读 8 字节包头，再按声明长度跳过包体；只有完整跳过一个包才算排干。
+     *
+     * @return 已完整丢弃的字节数。包头前 EOF/超时视为没有迟到数据，返回已丢弃量。
+     * @throws IOException 包体读到一半超时/EOF，或声明长度非法/包过大：流已错位，调用方必须重连。
+     */
+    fun drain(input: InputStream, beforeRead: () -> Unit = {}, keepGoing: () -> Boolean = { true },
+              trace: (String, ByteArray) -> Unit = { _, _ -> }): Long {
+        val header = ByteArray(8)
+        val skip = ByteArray(8192)
+        var total = 0L
+        while (keepGoing()) {
+            var got = 0
+            while (got < header.size) {
+                beforeRead()
+                val n = try {
+                    input.read(header, got, header.size - got)
+                } catch (e: SocketTimeoutException) {
+                    if (got == 0) return total
+                    throw IOException("PTP/IP drain timeout after $got header bytes", e)
+                }
+                if (n < 0) {
+                    if (got == 0) return total
+                    throw EOFException("PTP/IP connection closed mid-packet")
+                }
+                got += n
+            }
+            val length = le(header).int
+            if (length !in 8..PACKET_MAX) {
+                trace("RX_INVALID_HEADER", header)
+                throw IOException("Invalid PTP/IP packet length: $length")
+            }
+            // 迟到包不应是整张原图；超过 512 KB 说明相机还在持续吐数据，排不干净，交给调用方重连。
+            if (length > 512 * 1024) throw IOException("PTP/IP drain packet too large: $length")
+            var remaining = length - 8
+            while (remaining > 0) {
+                if (!keepGoing()) throw IOException("PTP/IP drain budget exhausted mid-packet")
+                beforeRead()
+                val n = try {
+                    input.read(skip, 0, minOf(remaining, skip.size))
+                } catch (e: SocketTimeoutException) {
+                    throw IOException("PTP/IP drain timeout with $remaining payload bytes left", e)
+                }
+                if (n < 0) throw EOFException("PTP/IP connection closed mid-packet")
+                remaining -= n
+            }
+            total += length
+            if (total > 512 * 1024) throw IOException("PTP/IP drain overflow: $total")
+            trace("RX_DRAINED", header)
+        }
+        return total
+    }
+
     fun type(packet: ByteArray): Int {
         if (packet.size < 8 || le(packet).int != packet.size) throw IOException("Invalid PTP/IP header")
         return le(packet).getInt(4)

@@ -35,7 +35,9 @@ data class PictureControl(
     val params: PictureControlParams = PictureControlParams(),
     val family: Int = PictureControlCodec.FAMILY_DEFAULT,
     /** 来源说明，仅用于界面展示，不写进相机 */
-    val origin: String = ""
+    val origin: String = "",
+    /** Flexible Color 的完整调色配方；普通 NP3/NCP 为 null */
+    val flexible: FlexibleColor? = null
 ) {
     fun toPayload(): ByteArray = PictureControlCodec.build(name, curve, params, family)
 }
@@ -49,6 +51,10 @@ internal object PictureControlCodec {
     private const val NAME_OFFSET = 0x002
     private const val NAME_LEN = 20
     const val FAMILY_DEFAULT = 0x05
+    /** 尼康校准文件按 1 MiB 封顶，和厂商工具的上限一致，避免把超大文件读进内存。 */
+    const val MAX_NIKON_FILE_BYTES = 1024 * 1024
+    private const val NCP_LEGACY_SIZE = 638
+    private const val NCP_CURVE_OFFSET = 124
 
     /** 参数偏移与步长（真机回读定位），顺序与机身菜单一致。 */
     private val paramOffset = linkedMapOf(
@@ -122,13 +128,20 @@ internal object PictureControlCodec {
 
     fun encode(value: Float, key: String): Byte {
         val step = paramStep[key] ?: 0.25f
-        val v = (value / step).roundToInt() and 0xFF
+        val range = when (key) {
+            "sharp" -> -3f..9f
+            "clarity", "midSharp" -> -5f..5f
+            "saturation", "quickSharp", "contrast", "brightness" -> -3f..3f
+            else -> -5f..5f
+        }
+        val v = (value.coerceIn(range.start, range.endInclusive) / step).roundToInt()
+            .coerceIn(-128, 127)
         return v.toByte()
     }
 
-    fun decode(raw: Int): Float {
+    fun decode(raw: Int, key: String): Float {
         val v = if (raw > 127) raw - 256 else raw
-        return v.toFloat()
+        return v.toFloat() * (paramStep[key] ?: 0.25f)
     }
 
     /** 解析一份 614 字节配方（读回校验与界面展示都走它）。 */
@@ -148,13 +161,13 @@ internal object PictureControlCodec {
             curve[i] = ((hi shl 8) or lo) / LUT_MAX.toFloat()
         }
         val params = PictureControlParams(
-            quickSharp = decode(bytes[0x018].toInt() and 0xFF),
-            sharp = decode(bytes[0x019].toInt() and 0xFF),
-            midSharp = decode(bytes[0x01A].toInt() and 0xFF),
-            clarity = decode(bytes[0x01B].toInt() and 0xFF),
-            contrast = decode(bytes[0x01C].toInt() and 0xFF),
-            brightness = decode(bytes[0x01D].toInt() and 0xFF),
-            saturation = decode(bytes[0x01E].toInt() and 0xFF)
+            quickSharp = decode(bytes[0x018].toInt() and 0xFF, "quickSharp"),
+            sharp = decode(bytes[0x019].toInt() and 0xFF, "sharp"),
+            midSharp = decode(bytes[0x01A].toInt() and 0xFF, "midSharp"),
+            clarity = decode(bytes[0x01B].toInt() and 0xFF, "clarity"),
+            contrast = decode(bytes[0x01C].toInt() and 0xFF, "contrast"),
+            brightness = decode(bytes[0x01D].toInt() and 0xFF, "brightness"),
+            saturation = decode(bytes[0x01E].toInt() and 0xFF, "saturation")
         )
         return PictureControl(name, curve, params, bytes[0x02C].toInt() and 0xFF, "机身配方")
     }
@@ -193,6 +206,17 @@ internal object PictureControlCodec {
             val va = ((a[LUT_OFFSET + i * 2].toInt() and 0xFF) shl 8) or (a[LUT_OFFSET + i * 2 + 1].toInt() and 0xFF)
             val vb = ((b[LUT_OFFSET + i * 2].toInt() and 0xFF) shl 8) or (b[LUT_OFFSET + i * 2 + 1].toInt() and 0xFF)
             if (kotlin.math.abs(va - vb) > tolerance) return false
+        }
+        return true
+    }
+
+    /** 读回校验：曲线、名字与参数区都要对得上，避免“曲线对但锐化/饱和度被改写”。 */
+    fun sameRecipe(a: ByteArray, b: ByteArray, curveTolerance: Int = 8, paramTolerance: Float = 0.26f): Boolean {
+        if (!sameCurve(a, b, curveTolerance)) return false
+        for ((key, offset) in paramOffset) {
+            val va = decode(a[offset].toInt() and 0xFF, key)
+            val vb = decode(b[offset].toInt() and 0xFF, key)
+            if (kotlin.math.abs(va - vb) > paramTolerance) return false
         }
         return true
     }
@@ -298,44 +322,121 @@ internal object PictureControlCodec {
      * 从尼康优化校准文件里取配方。
      * 顺序：614 字节原样配方 → 文件里找 512 字节曲线块（大端/小端都试）→ 找不到就返回 null。
      */
-    fun fromNikonFile(file: File, fallbackName: String): PictureControl? {
+    /**
+     * [preferFileFallback]：导入到相机槽位时传 true，直接用用户选中的文件名，
+     * 不再让 NP3 内部自带的名字覆盖它；普通解析仍保留文件里写好的官方名称。
+     */
+    fun fromNikonFile(
+        file: File,
+        fallbackName: String,
+        preferFileFallback: Boolean = false,
+        allowFlexible: Boolean = false
+    ): PictureControl? {
+        if (file.length() > MAX_NIKON_FILE_BYTES.toLong()) return null
         val bytes = runCatching { file.readBytes() }.getOrNull() ?: return null
-        return fromNikonBytes(bytes, fallbackName)
+        return fromNikonBytes(bytes, fallbackName, preferFileFallback, allowFlexible)
     }
 
-    fun fromNikonBytes(bytes: ByteArray, fallbackName: String): PictureControl? {
-        // 0) 标准 NP3：NCP\0 容器 + 392 字节参数区 + 可选 586 字节曲线扩展。
-        //    24Look 这类「灵活颜色」文件就是 978 字节，曲线 257 点、从 460 开始。
-        fromNp3Bytes(bytes, fallbackName)?.let { return it }
-        // 1) 文件本身就是一份 614 字节配方
+    /** 给界面用的拒绝原因；返回 null 表示可以继续解析。 */
+    fun nikonFileRejection(bytes: ByteArray): String? {
+        if (bytes.size > MAX_NIKON_FILE_BYTES) return "文件超过 1 MiB，尼康校准文件通常不到 1 KiB"
+        // Flexible Color 允许通过应用导入：曲线和基础参数能保留，
+        // 但色彩混合器写不进 614 字节配方，所以只在导入时提示会有损失。
+        if (bytes.size < 64 || bytes[0].toInt() != 'N'.code || bytes[1].toInt() != 'C'.code || bytes[2].toInt() != 'P'.code) {
+            return "不是尼康 NCP/NP2/NP3 校准文件"
+        }
+        if (bytes.size != NCP_LEGACY_SIZE && bytes.size < 392) {
+            return "文件结构不完整，缺少可解析的参数区"
+        }
+        return null
+    }
+
+    /** 灵活颜色文件的应用导入提示：内存卡导入无损，走 App 写槽位会丢失色彩混合器。 */
+    fun flexibleColorWarning(bytes: ByteArray): String? {
+        if (!isFlexibleColor(bytes)) return null
+        return "这是尼康「灵活颜色」校准文件：仅支持内存卡导入机身才能完整保留；通过应用导入/写入 C-1~C-9 只有曲线和基础参数，会有一定损失。"
+    }
+
+    /** Flexible Color 的 base 是 32；978 只是“带 586 字节曲线扩展”的常见形态，不是必要条件。 */
+    fun isFlexibleColor(bytes: ByteArray): Boolean {
+        if (bytes.size < 392) return false
+        if (bytes[0].toInt() != 'N'.code || bytes[1].toInt() != 'C'.code || bytes[2].toInt() != 'P'.code) return false
+        // 392 字节的纯参数版和 978 字节的曲线扩展版都合法；12..16 的 0310 是所有 NP3 共用的格式版本，不能拿来判灵活颜色。
+        return (bytes[53].toInt() and 0xFF) == 32
+    }
+
+    fun fromNikonBytes(
+        bytes: ByteArray,
+        fallbackName: String,
+        preferFileFallback: Boolean = false,
+        allowFlexible: Boolean = false
+    ): PictureControl? {
+        if (bytes.size > MAX_NIKON_FILE_BYTES) return null
+        // Flexible Color 不能降级成“扫曲线”的兜底配方，否则会把不完整的效果写进机身。
+        if (!allowFlexible && isFlexibleColor(bytes)) return null
+        // 0) 旧版 NCP 638：124 字节头 + 257 点曲线，没有 NP3 的色彩混合器。
+        fromLegacyNcp638(bytes, fallbackName, preferFileFallback)?.let { return it }
+        // 1) 标准 NP3：392 字节参数区 + 可选 586 字节曲线扩展（含 Flexible Color 978）。
+        fromNp3Bytes(bytes, fallbackName, preferFileFallback, allowFlexible)?.let { return it }
+        // 2) 文件本身就是一份 614 字节配方
         val direct = payloadAt(bytes, 0)
-        if (direct != null) recipeFromBytes(direct, fallbackName)?.let { return it }
-        // 2) 配方套在容器里（NP3 的 96 字节头 + 配方 + 尾部）：按偏移找 02 00 开头且曲线成立的块
-        val limit = minOf(bytes.size, 4 * 1024 * 1024) - PAYLOAD_SIZE
+        if (direct != null) recipeFromBytes(direct, fallbackName, preferFileFallback)?.let { return it }
+        // 3) 配方套在容器里（NP3 的 96 字节头 + 配方 + 尾部）：按偏移找 02 00 开头且曲线成立的块
+        val limit = minOf(bytes.size, MAX_NIKON_FILE_BYTES) - PAYLOAD_SIZE
         var off = 1
         while (off <= limit) {
             val found = payloadAt(bytes, off)
-            if (found != null) recipeFromBytes(found, fallbackName)?.let { return it }
+            if (found != null) recipeFromBytes(found, fallbackName, preferFileFallback)?.let { return it }
             off++
         }
-        // 3) 兜底：直接扫 512 字节曲线块
+        // 4) 兜底：直接扫 512 字节曲线块
         val curve = findCurveBlock(bytes) ?: return null
         val nm = asciiName(fallbackName)
         return PictureControl(nm, curve, PictureControlParams(), origin = "尼康文件")
     }
 
+    /** 旧版 NCP 638：名称在 0x10，257 点大端曲线从 0x7C 开始。 */
+    private fun fromLegacyNcp638(
+        bytes: ByteArray,
+        fallbackName: String,
+        preferFileFallback: Boolean
+    ): PictureControl? {
+        if (bytes.size != NCP_LEGACY_SIZE) return null
+        if (bytes[0].toInt() != 'N'.code || bytes[1].toInt() != 'C'.code || bytes[2].toInt() != 'P'.code) return null
+        if (bytes.size < NCP_CURVE_OFFSET + 257 * 2) return null
+        val rawName = buildString {
+            for (i in 0x10 until 0x24) {
+                val b = bytes[i].toInt() and 0xFF
+                if (b == 0) break
+                if (b in 0x20..0x7E) append(b.toChar()) else break
+            }
+        }
+        val curve = readCurveAt(bytes, NCP_CURVE_OFFSET, points = 255)
+        val nm = asciiName(
+            if (preferFileFallback && fallbackName.isNotBlank()) fallbackName
+            else rawName.ifBlank { fallbackName }
+        )
+        return PictureControl(nm, curve, PictureControlParams(), FAMILY_DEFAULT, "尼康 NCP")
+    }
+
     /**
      * 解析尼康 NP3 的 392 字节参数区 + 257 点曲线，转成 App 的 256 点配方。
      * 24Look 的曲线从 460 开始；有注释块时起点会后移，按库的规则算。
+     * 无曲线的 NP2/392 结构用对比度、高光、阴影、白场、黑场合成一条等效曲线。
      */
-    private fun fromNp3Bytes(bytes: ByteArray, fallbackName: String): PictureControl? {
+    private fun fromNp3Bytes(
+        bytes: ByteArray,
+        fallbackName: String,
+        preferFileFallback: Boolean,
+        allowFlexible: Boolean
+    ): PictureControl? {
         if (bytes.size < 392) return null
         if (bytes[0].toInt() != 'N'.code || bytes[1].toInt() != 'C'.code || bytes[2].toInt() != 'P'.code) {
             return null
         }
-        // 只认带 257 点曲线扩展的 NP3；392 字节的无曲线版本交给后面的 614/曲线扫描分支。
+        val flexible = isFlexibleColor(bytes)
+        if (flexible && !allowFlexible) return null
         val hasToneCurve = bytes.size >= 392 + 586 && np3ToneCurveStart(bytes) >= 0
-        if (!hasToneCurve) return null
         val rawName = buildString {
             for (i in 24 until minOf(43, bytes.size)) {
                 val b = bytes[i].toInt() and 0xFF
@@ -347,15 +448,56 @@ internal object PictureControlCodec {
         val clarity = ((bytes[92].toInt() and 0xFF) - 128) / 4f
         val midSharp = ((bytes[242].toInt() and 0xFF) - 128) / 4f
         val saturation = ((bytes[322].toInt() and 0xFF) - 128) / 100f * 3f
-        val curve = readNp3Curve(bytes)
+        val curve = if (hasToneCurve) {
+            readNp3Curve(bytes)
+        } else {
+            np3ParamCurve(
+                contrast = (bytes[272].toInt() and 0xFF) - 128,
+                highlights = (bytes[282].toInt() and 0xFF) - 128,
+                shadows = (bytes[292].toInt() and 0xFF) - 128,
+                white = (bytes[302].toInt() and 0xFF) - 128,
+                black = (bytes[312].toInt() and 0xFF) - 128
+            )
+        }
         val params = PictureControlParams(
             sharp = sharp.coerceIn(-3f, 9f),
             midSharp = midSharp.coerceIn(-5f, 5f),
             clarity = clarity.coerceIn(-5f, 5f),
+            // 曲线已经承载对比度/高光/阴影，614 里再写对比度会被机身禁用，所以只在无曲线时合成进 curve。
             saturation = saturation.coerceIn(-3f, 3f)
         )
-        val nm = asciiName(rawName.ifBlank { fallbackName })
-        return PictureControl(nm, curve, params, origin = "尼康 NP3")
+        val nm = asciiName(
+            if (preferFileFallback && fallbackName.isNotBlank()) fallbackName
+            else rawName.ifBlank { fallbackName }
+        )
+        return PictureControl(nm, curve, params, FAMILY_DEFAULT, when {
+            flexible -> "Flexible Color"
+            hasToneCurve -> "尼康 NP3"
+            else -> "尼康 NP2"
+        }, flexible = if (flexible) FlexibleColor.parse(bytes) else null)
+    }
+
+    /** 无曲线 NP2/392：把尼康的高光/阴影/白场/黑场压成一条单调曲线。 */
+    private fun np3ParamCurve(contrast: Int, highlights: Int, shadows: Int, white: Int, black: Int): FloatArray {
+        val c = (contrast / 100f).coerceIn(-1f, 1f)
+        val hi = (highlights / 100f).coerceIn(-1f, 1f)
+        val sh = (shadows / 100f).coerceIn(-1f, 1f)
+        val wh = (white / 100f).coerceIn(-1f, 1f)
+        val bl = (black / 100f).coerceIn(-1f, 1f)
+        val curve = FloatArray(LUT_POINTS)
+        for (i in 0 until LUT_POINTS) {
+            var t = i / 255f
+            t = 0.5f + (t - 0.5f) * (1f + c * 0.55f)
+            if (hi > 0f) t += hi * ((t - 0.5f) / 0.5f).coerceIn(0f, 1f) * 0.18f
+            if (sh > 0f) t += sh * ((0.5f - t) / 0.5f).coerceIn(0f, 1f) * 0.18f
+            if (wh != 0f) t += wh * t * 0.12f
+            if (bl != 0f) t = bl * 0.08f + t * (1f - bl * 0.08f)
+            curve[i] = t.coerceIn(0f, 1f)
+        }
+        enforceMonotonic(curve)
+        curve[0] = 0f
+        curve[LUT_POINTS - 1] = 1f
+        return curve
     }
 
     private fun np3ToneCurveStart(bytes: ByteArray): Int {
@@ -374,17 +516,22 @@ internal object PictureControlCodec {
     private fun readNp3Curve(bytes: ByteArray): FloatArray {
         val start = np3ToneCurveStart(bytes)
         val delta = if (start > 0) start - 392 else 0
-        val vals = IntArray(257)
-        for (i in 0 until 257) {
-            val off = 460 + delta + i * 2
+        return readCurveAt(bytes, 460 + delta)
+    }
+
+    /** 257 点（NP3）或 255 点（旧 NCP）大端 u16 曲线 → 256 点 0..1 曲线。 */
+    private fun readCurveAt(bytes: ByteArray, start: Int, points: Int = 257): FloatArray {
+        val vals = IntArray(points)
+        for (i in 0 until points) {
+            val off = start + i * 2
             if (off + 1 >= bytes.size) break
             vals[i] = ((bytes[off].toInt() and 0xFF) shl 8) or (bytes[off + 1].toInt() and 0xFF)
         }
         val curve = FloatArray(LUT_POINTS)
         for (i in 0 until LUT_POINTS) {
-            val pos = i * 256f / 255f
-            val a = pos.toInt().coerceIn(0, 256)
-            val b = (a + 1).coerceAtMost(256)
+            val pos = i * (points - 1f) / 255f
+            val a = pos.toInt().coerceIn(0, points - 1)
+            val b = (a + 1).coerceAtMost(points - 1)
             val f = pos - a
             val v = vals[a] * (1f - f) + vals[b] * f
             curve[i] = (v / LUT_MAX).coerceIn(0f, 1f)
@@ -400,9 +547,16 @@ internal object PictureControlCodec {
             (bytes[off + 3].toInt() and 0xFF)
     }
 
-    private fun recipeFromBytes(payload: ByteArray, fallbackName: String): PictureControl? {
+    private fun recipeFromBytes(
+        payload: ByteArray,
+        fallbackName: String,
+        preferFileFallback: Boolean
+    ): PictureControl? {
         val pc = parse(payload) ?: return null
-        val nm = asciiName(pc.name.ifBlank { fallbackName })
+        val nm = asciiName(
+            if (preferFileFallback && fallbackName.isNotBlank()) fallbackName
+            else pc.name.ifBlank { fallbackName }
+        )
         return pc.copy(name = nm, origin = "尼康文件")
     }
 
@@ -627,6 +781,9 @@ internal object PictureControlCodec {
  */
 internal object PicCtrlBackupStore {
 
+    /** 备份状态必须区分「原本为空」和「读取失败」，null 不能再当成空槽。 */
+    data class Backup(val raw: ByteArray?, val knownEmpty: Boolean)
+
     private fun dir(context: android.content.Context): File =
         File(context.filesDir, "picctrl-backup").apply { mkdirs() }
 
@@ -636,26 +793,40 @@ internal object PicCtrlBackupStore {
     private fun metaFile(context: android.content.Context, slot: Int): File =
         File(dir(context), "c$slot.txt")
 
-    fun save(context: android.content.Context, slot: Int, raw: ByteArray?, name: String, atMillis: Long) {
-        val empty = PictureControlCodec.isEmptySlot(raw)
-        runCatching {
-            if (empty) rawFile(context, slot).delete()
-            else rawFile(context, slot).writeBytes(raw!!)
+    fun save(
+        context: android.content.Context,
+        slot: Int,
+        raw: ByteArray?,
+        name: String,
+        atMillis: Long,
+        knownEmpty: Boolean = raw != null && PictureControlCodec.isEmptySlot(raw)
+    ): Boolean {
+        // 读取失败时 raw 为 null 且 knownEmpty=false：宁可不写备份，也不能把真实槽位标成空。
+        if (!knownEmpty && raw == null) return false
+        return runCatching {
+            if (knownEmpty) rawFile(context, slot).delete() else rawFile(context, slot).writeBytes(raw!!)
             metaFile(context, slot).writeText(
                 buildString {
-                    appendLine(if (empty) "EMPTY" else "RAW")
+                    appendLine(if (knownEmpty) "EMPTY" else "RAW")
                     appendLine(name)
                     appendLine(atMillis)
                 }
             )
-        }
+            true
+        }.getOrDefault(false)
     }
 
-    fun load(context: android.content.Context, slot: Int): ByteArray? {
-        val f = rawFile(context, slot)
-        if (!f.isFile) return null
-        return runCatching { f.readBytes() }.getOrNull()
+    fun loadState(context: android.content.Context, slot: Int): Backup? {
+        val meta = metaFile(context, slot)
+        if (!meta.isFile) return null
+        val kind = runCatching { meta.readLines().firstOrNull() }.getOrNull() ?: return null
+        if (kind == "EMPTY") return Backup(null, true)
+        val raw = runCatching { rawFile(context, slot).takeIf { it.isFile }?.readBytes() }.getOrNull()
+            ?: return null
+        return Backup(raw, false)
     }
+
+    fun load(context: android.content.Context, slot: Int): ByteArray? = loadState(context, slot)?.raw
 
     /** 有没有备份、备份的是什么，给界面一行字。 */
     fun describe(context: android.content.Context, slot: Int): String {
@@ -670,10 +841,16 @@ internal object PicCtrlBackupStore {
             java.text.SimpleDateFormat("MM-dd HH:mm", java.util.Locale.CHINA).format(java.util.Date(at))
         } else ""
         return if (kind == "EMPTY") "备份：原本为空 · $stamp"
-        else "备份：${name.ifBlank { "未知名称" }} · $stamp"
+        else {
+            val available = rawFile(context, slot).isFile
+            if (available) "备份：${name.ifBlank { "未知名称" }} · $stamp"
+            else "备份：RAW 文件缺失，无法安全回滚"
+        }
     }
 
-    fun hasBackup(context: android.content.Context, slot: Int): Boolean =
-        rawFile(context, slot).isFile || (metaFile(context, slot).isFile &&
-            runCatching { metaFile(context, slot).readLines().firstOrNull() }.getOrNull() == "EMPTY")
+    fun hasBackup(context: android.content.Context, slot: Int): Boolean {
+        val kind = runCatching { metaFile(context, slot).takeIf { it.isFile }?.readLines()?.firstOrNull() }
+            .getOrNull() ?: return false
+        return kind == "EMPTY" || rawFile(context, slot).isFile
+    }
 }

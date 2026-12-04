@@ -22,8 +22,10 @@ import androidx.compose.ui.graphics.ImageBitmap
  */
 internal object GalleryThumbCache {
 
-    /** 网格缩略图长边，和 GalleryScreen 的 GALLERY_THUMB_SIDE 保持一致。 */
-    const val THUMB_SIDE = 420
+    /** 网格缩略图长边，和 GalleryScreen 的 GALLERY_THUMB_SIDE 保持一致。
+     *  420 在高 DPI 手机的四列网格里正好被放大，字和截图边缘会发糊；
+     *  提到 640 做约 2 倍超采样，再交给高质量缩放上屏。 */
+    const val THUMB_SIDE = 640
 
     private val capacity: Int = run {
         val heap = Runtime.getRuntime().maxMemory()

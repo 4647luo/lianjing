@@ -13,12 +13,13 @@
 | OkHttp / logging-interceptor | 4.12.0 | Apache-2.0 |
 | AndroidX ExifInterface | 1.3.7 | Apache-2.0 |
 | AndroidX DocumentFile | 1.0.1 | Apache-2.0 |
-| AndroidX Core KTX | 1.13.1 | Apache-2.0 |
-| AndroidX Lifecycle Runtime KTX / Compose | 2.8.2 | Apache-2.0 |
-| AndroidX Activity Compose | 1.9.0 | Apache-2.0 |
-| Jetpack Compose (BOM) | 2024.12.01 | Apache-2.0 |
+| AndroidX Core KTX | 1.19.1 | Apache-2.0 |
+| AndroidX Lifecycle Runtime KTX / Compose | 2.11.1 | Apache-2.0 |
+| AndroidX Activity Compose | 1.13.0 | Apache-2.0 |
+| Jetpack Compose (BOM) | 2026.09.00 | Apache-2.0 |
 | AndroidX Navigation Compose | 2.7.7 | Apache-2.0 |
-| Haze (dev.chrisbanes.haze) | 1.2.0 | Apache-2.0 |
+| Haze (dev.chrisbanes.haze) | 2.1.0 | Apache-2.0 |
+| Backdrop（Kyant0/AndroidLiquidGlass） | 2.0.1 | Apache-2.0 |
 | Coil (coil-compose / coil-base) | 2.6.0 | Apache-2.0 |
 | Telephoto (zoomable, zoomable-image, zoomable-image-coil) | 0.13.0 | Apache-2.0 |
 | Telephoto sub-sampling-image（随 zoomable-image 传递引入） | 0.13.0 | Apache-2.0 |
@@ -41,6 +42,12 @@ Apache-2.0 license text: https://www.apache.org/licenses/LICENSE-2.0
 - Coil 用于图库缩略图的解码与内存缓存（`ui/douk/GalleryThumbs.kt`），内存缓存按进程堆 15% 封顶，不写磁盘缓存；Coil 的 API 以 Gradle 依赖形式引用，**未修改其源码**。
 - Telephoto 用于「细节查看」页的平移缩放（`ui/douk/ImageDetailScreen.kt`），同样以 Gradle 依赖引用，未修改源码；当前版本内**未启用**其 `sub-sampling` 分块渲染路径。
 - 两者均为 Apache-2.0，保留原作者版权与许可声明；本项目未使用其项目名称、Logo 或图标作为自身品牌。
+
+### 1.2 Backdrop 使用说明
+
+- 底部 Douk 栏、参数选择卡、间隔拍摄卡、连拍张数卡与图库来源菜单使用 `io.github.kyant0:backdrop:2.0.1`（Kyant0/AndroidLiquidGlass，Apache-2.0），以 Gradle 依赖方式引用，**未修改其源码**。
+- 页面内容通过 `Modifier.layerBackdrop` 录制成纹理，玻璃组件通过 `Modifier.drawBackdrop` 取背景做模糊、折射与高光；不复制或再分发该库代码。
+- 普通卡片仍使用 Haze 2.1.0 的模糊效果；Haze 与 Backdrop 的版权与许可声明均保留在本文件。
 
 ## 2. Protocol research references / 协议研究参考
 

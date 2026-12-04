@@ -93,6 +93,7 @@ internal fun TransferSheet(onDismiss: () -> Unit) {
             decorFitsSystemWindows = false
         )
     ) {
+        DoukDialogWindowAnimations(com.lutcamera.lutcamerapro.R.style.DoukSheetWindowAnimation)
         Box(
             modifier = Modifier
                 .fillMaxSize()

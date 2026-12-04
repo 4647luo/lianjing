@@ -5,8 +5,17 @@ import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.os.Build
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -38,7 +47,9 @@ import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.BatteryFull
 import androidx.compose.material.icons.rounded.Bluetooth
 import androidx.compose.material.icons.rounded.CameraAlt
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.ChevronRight
+import androidx.compose.material.icons.rounded.SwapHoriz
 import androidx.compose.material.icons.rounded.MenuBook
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.SdCard
@@ -52,6 +63,8 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -70,6 +83,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -97,12 +111,22 @@ fun DeviceScreen(
     onAddDevice: () -> Unit,
     onOpenControl: () -> Unit,
     // 当前显示哪一组服务卡片："wifi" = Wi‑Fi|USB 页，"bluetooth" = 蓝牙页。
-    // 切换入口已经挪到相机照片右上角的小胶囊，不再靠底部栏二次点击弹层。
+    // 再点一次底部「设备」会弹出连接方式卡；标题旁的小胶囊也能打开同一张卡。
     serviceMode: String = "wifi",
-    onServiceSelect: (String) -> Unit = {}
+    onServiceSelect: (String) -> Unit = {},
+    switchTick: Int = 0,
+    onSwitchConsumed: () -> Unit = {}
 ) {
     var showManual by remember { mutableStateOf(false) }
+    var showServiceSwitch by remember { mutableStateOf(false) }
     val context = LocalContext.current
+
+    LaunchedEffect(switchTick) {
+        if (switchTick <= 0) return@LaunchedEffect
+        showServiceSwitch = !showServiceSwitch
+        onSwitchConsumed()
+    }
+    BackHandler(enabled = showServiceSwitch) { showServiceSwitch = false }
 
     // 设备页的相机实物照片只做展示：要换图请去「设置 → 通用 → 设备页相机照片」，
     // 这里读的是同一个文件，设置页换完回来就跟着变。
@@ -142,7 +166,7 @@ fun DeviceScreen(
 
     if (state.lockedImportPrompt) {
         val onlyNew = DoukPrefs.lockedNewOnly
-        AlertDialog(
+        DoukAlertDialog(
             onDismissRequest = { state.dismissLockedImport() },
             title = {
                 Text(
@@ -211,7 +235,13 @@ fun DeviceScreen(
                 // 顶栏刷新按钮与下拉刷新同一口径：已连接刷新状态，未连接才搜索
                 if (state.isConnected) state.refreshConnectedStatus() else state.searchDevices(context)
             },
-            onManual = { showManual = true }
+            onManual = { showManual = true },
+            serviceMode = serviceMode,
+            // 右上角胶囊不再开选择卡：点一下就在 Wi‑Fi|USB 与蓝牙之间切换。
+            onServiceClick = {
+                showServiceSwitch = false
+                onServiceSelect(if (serviceMode == "bluetooth") "wifi" else "bluetooth")
+            }
         )
 
         // pull 用 lambda 传给指示条：拖拽时只重组顶部这一小块，
@@ -237,9 +267,7 @@ fun DeviceScreen(
                 PhotoHero(
                     photo = cameraPhoto,
                     connected = true,
-                    modelName = state.profile.name,
-                    serviceMode = serviceMode,
-                    onServiceSelect = onServiceSelect
+                    modelName = state.profile.name
                 )
                 Spacer(modifier = Modifier.height(DoukSpace.lg))
                 when (serviceMode) {
@@ -265,9 +293,7 @@ fun DeviceScreen(
                 PhotoHero(
                     photo = cameraPhoto,
                     connected = false,
-                    modelName = "",
-                    serviceMode = serviceMode,
-                    onServiceSelect = onServiceSelect
+                    modelName = ""
                 )
                 if (state.showAddDeviceButton) {
                     Spacer(modifier = Modifier.height(DoukSpace.lg))
@@ -326,8 +352,52 @@ fun DeviceScreen(
         }
     }
 
+    // 再点一次底部「设备」打开连接方式卡：不再铺全屏灰底，也不再停在屏幕中间，
+    // 而是像底栏的一块延伸卡贴在 Douk 栏上方，展开/收起从底栏方向滑入滑出。
+    AnimatedVisibility(
+        visible = showServiceSwitch,
+        modifier = Modifier.fillMaxSize(),
+        enter = fadeIn(tween(170, easing = DoukMotion.decelerate)) +
+            slideInVertically(
+                animationSpec = tween(280, easing = DoukMotion.spring),
+                initialOffsetY = { it / 5 }
+            ) +
+            scaleIn(
+                animationSpec = tween(280, easing = DoukMotion.spring),
+                initialScale = 0.96f,
+                transformOrigin = TransformOrigin(0.5f, 1f)
+            ),
+        exit = fadeOut(tween(150, easing = DoukMotion.decelerate)) +
+            slideOutVertically(
+                animationSpec = tween(190, easing = DoukMotion.decelerate),
+                targetOffsetY = { it / 6 }
+            ) +
+            scaleOut(
+                animationSpec = tween(190, easing = DoukMotion.decelerate),
+                targetScale = 0.97f,
+                transformOrigin = TransformOrigin(0.5f, 1f)
+            )
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                // 和底栏同宽、同左右留白，底部让开 Dock 自身高度后贴在它上方
+                .padding(start = 18.dp, end = 18.dp, bottom = 104.dp),
+            contentAlignment = Alignment.BottomCenter
+        ) {
+            ServiceSwitchCard(
+                current = serviceMode,
+                onPick = {
+                    onServiceSelect(it)
+                    showServiceSwitch = false
+                },
+                modifier = Modifier.fillMaxWidth()
+            )
+        }
+    }
+
     if (showManual) {
-        AlertDialog(
+        DoukAlertDialog(
             onDismissRequest = { showManual = false },
             shape = RoundedCornerShape(24.dp),
             containerColor = DoukColors.surface,
@@ -339,16 +409,69 @@ fun DeviceScreen(
             title = { Text("使用手册", style = DoukType.h2, color = DoukColors.textPrimary) },
             text = {
                 Column {
-                    ManualLine("1. 相机与手机先建立连接：Wi-Fi AP 直连、Wi-Fi STA 或 USB PTP 三选一。")
-                    ManualLine("2. 相机菜单 → 连接至智能设备（Wi-Fi）；部分机型另有「连接至计算机」，可选它走 USB PTP。")
-                    ManualLine("3. 回到设备页点「添加设备」，选择连接方式后搜索并配对。")
-                    ManualLine("4. 连接成功后进入控制页监看实时取景、调整曝光与对焦参数。")
-                    ManualLine("5. 蓝牙可做 GPS 推送或 ML‑L7 快门/录像遥控，两者共用一条链路；蓝牙不承担图传。")
+                    ManualLine("作者正在编写")
                 }
             }
         )
     }
 
+}
+
+/** 设备页顶部的一条连接性能开关：省电优先 / 连接速度优先。 */
+@Composable
+private fun PowerSaveCard(state: DoukState) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(DoukShapes.cardSmall)
+            .doukCardSurface(DoukShapes.cardSmall, fillAlpha = 0.56f)
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Box(
+            modifier = Modifier
+                .size(34.dp)
+                .clip(CircleShape)
+                .background(
+                    if (state.powerSaveMode) DoukColors.surfaceMuted
+                    else DoukColors.accentSoft
+                ),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(
+                Icons.Rounded.BatteryFull,
+                contentDescription = null,
+                tint = if (state.powerSaveMode) DoukColors.textSecondary else DoukColors.accent,
+                modifier = Modifier.size(19.dp)
+            )
+        }
+        Spacer(modifier = Modifier.width(10.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                "省电模式",
+                fontSize = 14.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = DoukColors.textPrimary
+            )
+            Text(
+                if (state.powerSaveMode)
+                    "空闲心跳 60 秒、Wi‑Fi 保持普通功耗；连接稍慢，但更省电"
+                else
+                    "已关闭：连接期间 Wi‑Fi 低延迟、心跳 15 秒，优先把连接拉快",
+                fontSize = 11.sp,
+                color = DoukColors.textTertiary,
+                lineHeight = 15.sp
+            )
+        }
+        Switch(
+            checked = state.powerSaveMode,
+            onCheckedChange = { state.updatePowerSaveMode(it) },
+            colors = SwitchDefaults.colors(
+                checkedTrackColor = DoukColors.accent,
+                uncheckedTrackColor = DoukColors.outline.copy(alpha = 0.42f)
+            )
+        )
+    }
 }
 
 /** 相机热点入口：默认引导到系统 Wi‑Fi，应用内直接加入只作备用。 */
@@ -396,7 +519,7 @@ internal fun CameraHotspotDialog(state: DoukState, onClose: () -> Unit) {
         if (granted) refresh() else launcher.launch(permissions)
     }
 
-    AlertDialog(
+    DoukAlertDialog(
         onDismissRequest = onClose,
         // 四角统一 24dp：原来用的 sheet 形状只有上面两个角是圆的，底部是直角，
         // 在平板大屏上看起来像从底边裁出来的一块。
@@ -554,7 +677,13 @@ internal fun CameraHotspotDialog(state: DoukState, onClose: () -> Unit) {
 }
 
 @Composable
-private fun DeviceTopBar(onAdd: () -> Unit, onRefresh: () -> Unit, onManual: () -> Unit) {
+private fun DeviceTopBar(
+    onAdd: () -> Unit,
+    onRefresh: () -> Unit,
+    onManual: () -> Unit,
+    serviceMode: String,
+    onServiceClick: () -> Unit
+) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -564,9 +693,14 @@ private fun DeviceTopBar(onAdd: () -> Unit, onRefresh: () -> Unit, onManual: () 
         Text(
             text = "设备",
             style = DoukType.h1,
-            color = DoukColors.textPrimary,
-            modifier = Modifier.weight(1f)
+            color = DoukColors.textPrimary
         )
+        Spacer(Modifier.width(8.dp))
+        ServiceModeChip(
+            label = if (serviceMode == "bluetooth") "蓝牙" else "Wi‑Fi|USB",
+            onClick = onServiceClick
+        )
+        Spacer(Modifier.weight(1f))
         TopBarAction(Icons.Rounded.Add, "添加设备", onAdd)
         TopBarAction(Icons.Rounded.Refresh, "刷新搜索", onRefresh)
         TopBarAction(Icons.Rounded.MenuBook, "使用手册", onManual)
@@ -659,120 +793,167 @@ private fun ConnectedStatus(state: DoukState) {
     }
 }
 
-/** 相机实物照片区：空态只放图与图标，已连接时叠型号名与状态胶囊 */
+/** 连接方式卡：贴在底栏上方，两项横排；点空白不铺遮罩，再点一次底栏「设备」收起。 */
 @Composable
-private fun PhotoHero(
-    photo: ImageBitmap?,
-    connected: Boolean,
-    modelName: String,
-    serviceMode: String = "wifi",
-    onServiceSelect: (String) -> Unit = {}
+private fun ServiceSwitchCard(
+    current: String,
+    onPick: (String) -> Unit,
+    modifier: Modifier = Modifier
 ) {
-    // 服务切换胶囊和照片分成上下两块，中间留 16dp：
-    // 之前胶囊贴在照片卡片顶部（等于被照片那块大卡片套住），现在各占一块，视觉上不再黏在一起。
-    Column(modifier = Modifier.fillMaxWidth()) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterHorizontally),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            HeroServiceChip(
-                label = "蓝牙",
-                icon = Icons.Rounded.Bluetooth,
-                selected = serviceMode == "bluetooth"
-            ) { onServiceSelect("bluetooth") }
-            HeroServiceChip(
-                label = "Wi‑Fi|USB",
-                icon = Icons.Rounded.Wifi,
-                selected = serviceMode == "wifi"
-            ) { onServiceSelect("wifi") }
-        }
-
-        Spacer(modifier = Modifier.height(16.dp))
-
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .aspectRatio(1.55f)
-        ) {
-            if (photo != null) {
-                // 透明底机身 PNG 直接铺满，不加圆角裁切、阴影和黑色渐变，
-                // 避免图片周围出现一圈看得见的「画框」。
-                Image(
-                    bitmap = photo,
-                    contentDescription = "相机照片",
-                    modifier = Modifier.fillMaxSize(),
-                    contentScale = ContentScale.Fit
-                )
-            } else {
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .clip(DoukShapes.card)
-                        .background(DoukColors.surfaceMuted)
-                ) {
-                    // 没设照片时的占位：一圈很淡的主色光晕 + 相机图标，不写字
-                    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                        Box(
-                            modifier = Modifier
-                                .size(124.dp)
-                                .clip(CircleShape)
-                                .background(DoukColors.accentContainer)
-                        )
-                        Icon(
-                            Icons.Rounded.CameraAlt,
-                            contentDescription = null,
-                            tint = DoukColors.accent.copy(alpha = 0.62f),
-                            modifier = Modifier.size(52.dp)
-                        )
-                    }
-                }
-            }
-
-            // 图片只放机身 PNG，不再叠加「在线」和相机型号，避免透明底图片周围出现遮挡
-        }
+    val shape = RoundedCornerShape(28.dp)
+    Row(
+        modifier = modifier
+            // 直接交给 doukDockLook 做面纱、高光、描边和投影；不要再垫一层 94% 实色，
+            // 否则会把玻璃压成一块白塑料。下面小字已去掉，只留图标和名称。
+            .doukDockLook(shape)
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null
+            ) { }
+            .padding(6.dp),
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        ServiceSwitchOption(
+            icon = Icons.Rounded.Wifi,
+            title = "Wi‑Fi|USB",
+            selected = current != "bluetooth",
+            modifier = Modifier.weight(1f)
+        ) { onPick("wifi") }
+        ServiceSwitchOption(
+            icon = Icons.Rounded.Bluetooth,
+            title = "蓝牙",
+            selected = current == "bluetooth",
+            modifier = Modifier.weight(1f)
+        ) { onPick("bluetooth") }
     }
 }
 
-/** 照片上方的一枚独立胶囊：选中填主色，未选中是半透明深底 */
 @Composable
-private fun HeroServiceChip(
-    label: String,
+private fun ServiceSwitchOption(
     icon: ImageVector,
+    title: String,
     selected: Boolean,
+    modifier: Modifier = Modifier,
     onClick: () -> Unit
 ) {
-    val pill = RoundedCornerShape(percent = 50)
-    // 只留一层填充：以前选中态是「实心胶囊 + 外面再描一圈」，看起来像小胶囊套在大胶囊里。
+    val shape = RoundedCornerShape(22.dp)
     Row(
-        modifier = Modifier
-            .clip(pill)
-            .background(
-                if (selected) DoukColors.accent.copy(alpha = 0.94f)
-                else Color.Black.copy(alpha = 0.62f),
-                pill
-            )
+        modifier = modifier
+            .clip(shape)
+            .background(if (selected) DoukColors.accentSoft else Color.Transparent)
             .clickable(
                 interactionSource = remember { MutableInteractionSource() },
                 indication = null,
                 onClick = onClick
             )
-            .padding(horizontal = 12.dp, vertical = 6.dp),
+            .padding(horizontal = 12.dp, vertical = 13.dp),
+        horizontalArrangement = Arrangement.Center,
         verticalAlignment = Alignment.CenterVertically
     ) {
         Icon(
             icon,
-            contentDescription = label,
-            tint = if (selected) Color.White else Color.White.copy(alpha = 0.82f),
-            modifier = Modifier.size(14.dp)
+            contentDescription = null,
+            tint = if (selected) DoukColors.accent else DoukColors.textSecondary,
+            modifier = Modifier.size(18.dp)
+        )
+        Spacer(Modifier.width(7.dp))
+        Text(
+            title,
+            fontSize = 14.sp,
+            fontWeight = FontWeight.SemiBold,
+            color = if (selected) DoukColors.textPrimary else DoukColors.textSecondary
+        )
+    }
+}
+
+/** 相机实物照片区：空态只放图与图标，已连接时叠型号名与状态胶囊 */
+@Composable
+private fun PhotoHero(
+    photo: ImageBitmap?,
+    connected: Boolean,
+    modelName: String
+) {
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .aspectRatio(1.55f)
+    ) {
+        if (photo != null) {
+            // 透明底机身 PNG 直接铺满，不加圆角裁切、阴影和黑色渐变，
+            // 避免图片周围出现一圈看得见的「画框」。
+            Image(
+                bitmap = photo,
+                contentDescription = "相机照片",
+                modifier = Modifier.fillMaxSize(),
+                contentScale = ContentScale.Fit
+            )
+        } else {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .clip(DoukShapes.card)
+                    .background(DoukColors.surfaceMuted)
+            ) {
+                // 没设照片时的占位：一圈很淡的主色光晕 + 相机图标，不写字
+                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    Box(
+                        modifier = Modifier
+                            .size(124.dp)
+                            .clip(CircleShape)
+                            .background(DoukColors.accentContainer)
+                    )
+                    Icon(
+                        Icons.Rounded.CameraAlt,
+                        contentDescription = null,
+                        tint = DoukColors.accent.copy(alpha = 0.62f),
+                        modifier = Modifier.size(52.dp)
+                    )
+                }
+            }
+        }
+
+        // 图片只放机身 PNG，不再叠加「在线」和相机型号，避免透明底图片周围出现遮挡
+    }
+}
+
+/** 标题旁当前连接方式：只显示当前值，点它也能打开同一张切换卡 */
+@Composable
+private fun ServiceModeChip(label: String, onClick: () -> Unit) {
+    val pill = RoundedCornerShape(percent = 50)
+    Row(
+        modifier = Modifier
+            .padding(end = 6.dp)
+            .clip(pill)
+            .doukCardSurface(pill, fillAlpha = 0.44f)
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                onClick = onClick
+            )
+            .padding(horizontal = 11.dp, vertical = 5.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Icon(
+            if (label.startsWith("蓝牙")) Icons.Rounded.Bluetooth else Icons.Rounded.Wifi,
+            contentDescription = null,
+            tint = DoukColors.accent,
+            modifier = Modifier.size(13.dp)
         )
         Spacer(Modifier.width(5.dp))
         Text(
             label,
             fontSize = 11.sp,
-            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-            color = if (selected) Color.White else Color.White.copy(alpha = 0.82f),
+            fontWeight = FontWeight.SemiBold,
+            color = DoukColors.textPrimary,
             maxLines = 1
+        )
+        // 点一下直接切到另一种连接方式，用双向箭头而不是「>」，避免看起来像还要再开一层。
+        Icon(
+            Icons.Rounded.SwapHoriz,
+            contentDescription = null,
+            tint = DoukColors.textTertiary,
+            modifier = Modifier.size(13.dp)
         )
     }
 }

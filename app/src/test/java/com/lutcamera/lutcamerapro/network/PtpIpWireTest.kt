@@ -118,6 +118,24 @@ class PtpIpWireTest {
     @Test(expected=IOException::class) fun declaredFrameLimitIsEnforced() {
         PtpIpWire.transaction(ByteArrayInputStream(start(42, 99999)), ByteArrayOutputStream(), 42, 0x9203, maxData=100)
     }
+    @Test fun drainSkipsWholeLatePacketAndKeepsNextTransactionAligned() {
+        val late = response(42)
+        val input = ByteArrayInputStream(late + response(43))
+        var packets = 0
+        assertEquals(late.size.toLong(), PtpIpWire.drain(input,
+            keepGoing = { packets == 0 },
+            trace = { _, _ -> packets++ }))
+        assertEquals(0x2001, PtpIpWire.transaction(input, ByteArrayOutputStream(), 43, 0x1008).response.code)
+    }
+    @Test fun drainReturnsZeroWhenNoLateData() {
+        assertEquals(0L, PtpIpWire.drain(ByteArrayInputStream(ByteArray(0))))
+    }
+    @Test(expected=IOException::class) fun drainRejectsPacketTruncatedInPayload() {
+        PtpIpWire.drain(ByteArrayInputStream(response(42).dropLast(1).toByteArray()))
+    }
+    @Test(expected=IOException::class) fun drainRejectsInvalidHeader() {
+        PtpIpWire.drain(ByteArrayInputStream(payload(8) { putInt(Int.MAX_VALUE); putInt(12) }))
+    }
     @Test(expected=IOException::class) fun shortDataPhaseRejected() {
         val all = start(42, 5) + data(42, 12, byteArrayOf(1)) + response()
         PtpIpWire.transaction(ByteArrayInputStream(all), ByteArrayOutputStream(), 42, 0x9203)

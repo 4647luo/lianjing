@@ -6,6 +6,11 @@ import android.os.Build
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -13,6 +18,7 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -23,6 +29,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
@@ -44,6 +51,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -54,17 +62,20 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import dev.chrisbanes.haze.hazeSource
+import com.kyant.backdrop.backdrops.layerBackdrop
+import com.kyant.backdrop.backdrops.rememberLayerBackdrop
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.core.content.ContextCompat
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.zIndex
 import androidx.navigation.NavDestination.Companion.hierarchy
 import androidx.navigation.NavGraph.Companion.findStartDestination
 import androidx.navigation.compose.NavHost
@@ -149,8 +160,10 @@ fun DoukRoot() {
     var showCameraGallery by remember { mutableStateOf(false) }
     // 在图库页再点一次底部「图库」，就把「照片 / 相册」条从底部弹出来
     var gallerySwitchTick by remember { mutableStateOf(0) }
+    // 在设备页再点一次底部「设备」，就从底栏位置弹出连接方式卡
+    var deviceSwitchTick by remember { mutableStateOf(0) }
     // 设备页显示哪一组服务卡片：蓝牙 / Wi‑Fi|USB。
-    // 切换入口在相机照片右上角的小胶囊上，不再靠「再点一次设备」弹浮层。
+    // 切换入口是顶部「设备」旁的当前模式胶囊，不再常驻分段按钮。
     var deviceServiceMode by remember { mutableStateOf("wifi") }
     // 运行日志落盘需要 Context；Application 已安装，这里只作为兜底（重复调用无副作用）
     LaunchedEffect(Unit) { DoukLog.install(context) }
@@ -237,6 +250,12 @@ fun DoukRoot() {
         }
     }
 
+    val overlayHost = remember { DoukOverlayHost() }
+    val backdrop = rememberLayerBackdrop()
+    CompositionLocalProvider(
+        LocalDoukOverlayHost provides overlayHost,
+        LocalDoukBackdrop provides backdrop
+    ) {
     DoukTheme {
         Surface(
             color = Color.Transparent,
@@ -244,8 +263,8 @@ fun DoukRoot() {
                 .fillMaxSize()
                 .background(DoukColors.backgroundBrush)
         ) {
-            // hazeSource 只挂页面内容这一层：底栏、服务切换条、批量操作卡都是它的兄弟节点、
-            // 画在它之后，hazeEffect 才能取到真正压在下面的内容。
+            // layerBackdrop 只挂页面内容这一层：底栏、服务切换条、批量操作卡都是它的兄弟节点、
+            // 画在它之后，drawBackdrop 才能取到真正压在下面的内容。
             // （之前把源上移到根层，源里连底栏自己也一起被捕获，糊到的是自己，看着就是一块实色。）
             Box(Modifier.fillMaxSize()) {
             // 背景只负责铺色。
@@ -256,7 +275,7 @@ fun DoukRoot() {
             )
             if (showAddDevice) {
                 // 这两页在主 Scaffold 之外，edge-to-edge 下要自己让开系统栏。
-                // 页面上没有悬浮底栏，不做 hazeSource，省掉一次全屏 RenderNode 捕获。
+                // 页面上没有悬浮底栏，不做 layerBackdrop，省掉一次全屏 RenderNode 捕获。
                 Box(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding()) {
                     AddDeviceScreen(
                         state = state,
@@ -276,7 +295,14 @@ fun DoukRoot() {
                 }
             } else if (showCameraGallery) {
                 BackHandler { showCameraGallery = false }
-                Box(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding()) {
+                Box(
+                    Modifier
+                        .fillMaxSize()
+                        .statusBarsPadding()
+                        .navigationBarsPadding()
+                        .layerBackdrop(backdrop)
+                ) {
+                    Box(Modifier.fillMaxSize().background(DoukColors.backgroundBrush))
                     GalleryScreen(state = state, startInCamera = true)
                 }
             } else if (state.previewFullscreen) {
@@ -305,12 +331,18 @@ fun DoukRoot() {
                                 .fillMaxSize()
                                 .padding(top = padding.calculateTopPadding())
                         ) {
-                        // 页面内容这层做源：底栏与浮层都在它上面，那句话才能糊出内容本身。
+                        // 页面内容这层录成 Backdrop 纹理：底栏与浮层都在它上面，
+                        // drawBackdrop 才能取到真正压在下面的内容做折射。
                         Box(
                             modifier = Modifier
                                 .fillMaxSize()
-                                .hazeSource(DoukColors.hazeState)
+                                .layerBackdrop(backdrop)
                         ) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .background(DoukColors.backgroundBrush)
+                        )
                         NavHost(
                             navController = nav,
                             startDestination = "device",
@@ -322,7 +354,9 @@ fun DoukRoot() {
                                     onAddDevice = { showAddDevice = true },
                                     onOpenControl = { nav.navigate("control") { launchSingleTop = true } },
                                     serviceMode = deviceServiceMode,
-                                    onServiceSelect = { deviceServiceMode = it }
+                                    onServiceSelect = { deviceServiceMode = it },
+                                    switchTick = deviceSwitchTick,
+                                    onSwitchConsumed = { deviceSwitchTick = 0 }
                                 )
                             }
                             composable("control") {
@@ -392,6 +426,7 @@ fun DoukRoot() {
                                 nav = nav,
                                 state = state,
                                 onGalleryReselect = { gallerySwitchTick++ },
+                                onDeviceReselect = { deviceSwitchTick++ },
                                 modifier = Modifier.fillMaxWidth()
                             )
                         }
@@ -404,7 +439,7 @@ fun DoukRoot() {
             // 自动导入就一直卡在「等待确认」上，表现就是保护文件从来不导入。
             if (state.lockedImportPrompt && currentRoute != "device") {
                 val onlyNew = DoukPrefs.lockedNewOnly
-                androidx.compose.material3.AlertDialog(
+                DoukAlertDialog(
                     onDismissRequest = { state.dismissLockedImport() },
                     title = {
                         Text(
@@ -442,7 +477,7 @@ fun DoukRoot() {
                 val lon = lonText.trim().toDoubleOrNull()
                 val valid = lat != null && lon != null &&
                     lat in -90.0..90.0 && lon in -180.0..180.0
-                androidx.compose.material3.AlertDialog(
+                DoukAlertDialog(
                     onDismissRequest = { state.vm.dismissManualGps() },
                     title = { Text("这批照片写入哪个地点？") },
                     text = {
@@ -517,8 +552,20 @@ fun DoukRoot() {
                         .background(chromeBottomColor)
                 )
             }
+            // 所有页面级浮层统一在根 Box 的最后一层绘制：位于底栏之上，
+            // 但不在 layerBackdrop 源里面，Backdrop 可以安全地折射页面背景。
+            overlayHost.content?.let { overlay ->
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .zIndex(30f)
+                ) {
+                    overlay()
+                }
+            }
             }
         }
+    }
     }
 }
 
@@ -527,7 +574,8 @@ private fun DoukBottomBar(
     nav: androidx.navigation.NavHostController,
     state: DoukState,
     modifier: Modifier = Modifier,
-    onGalleryReselect: () -> Unit = {}
+    onGalleryReselect: () -> Unit = {},
+    onDeviceReselect: () -> Unit = {}
 ) {
     val tabs = listOf(
         DoukTab("设备", "device", Icons.Rounded.CameraAlt),
@@ -546,17 +594,18 @@ private fun DoukBottomBar(
             .fillMaxWidth()
             .padding(start = 18.dp, end = 18.dp, top = 10.dp, bottom = 12.dp)
     ) {
-        Row(
+        BoxWithConstraints(
             modifier = Modifier
                 .fillMaxWidth()
-                // 玻璃开启时不要投影：半透明卡片会把背后的影子透出来，像多了一层方块
+                // 玻璃启用时由 drawBackdrop 内部画阴影，这里不再叠外层 shadow，避免双层投影
                 .then(
                     if (DoukColors.glass) Modifier
                     // 20dp 的投影会在手势条上方压出一圈灰带，看起来像另一块底板；
                     // 收到 12dp，只保留胶囊边缘的一点点浮起感。
                     else Modifier.shadow(12.dp, pill, clip = false)
                 )
-                .clip(pill)
+                // drawBackdrop 自带形状裁剪；外层再 clip 会把 Backdrop 的阴影一起裁掉
+                .then(if (DoukColors.glass) Modifier else Modifier.clip(pill))
                 // 玻璃开启时不再垫 96% 实色底，否则真实模糊会被整块盖住；
                 // 底栏背后的页面文字/图标由 hazeChild 直接高斯模糊。
                 .then(
@@ -568,74 +617,123 @@ private fun DoukBottomBar(
                     else Modifier.doukCardSurface(pill)
                 )
                 .padding(horizontal = 8.dp, vertical = 8.dp),
-            horizontalArrangement = Arrangement.SpaceAround,
-            verticalAlignment = Alignment.CenterVertically
         ) {
-            tabs.forEach { tab ->
-                val selected = current?.hierarchy?.any { it.route == tab.route } == true
-                Column(
+            // 选中态的玻璃胶囊不再各自贴在 tab 上，而是一整块在底栏里滑动。
+            // 弹簧用略低阻尼，换页时有一点点“液体追上手指”的过冲，但不会晃。
+            val tabWidth = maxWidth / tabs.size.toFloat()
+            val selectedIndex = tabs.indexOfFirst { tab ->
+                current?.hierarchy?.any { it.route == tab.route } == true
+            }
+            val indicatorOffset by animateDpAsState(
+                targetValue = if (selectedIndex >= 0) tabWidth * selectedIndex.toFloat() else 0.dp,
+                animationSpec = spring(
+                    dampingRatio = 0.72f,
+                    stiffness = Spring.StiffnessMediumLow
+                ),
+                label = "dockIndicator"
+            )
+            if (selectedIndex >= 0) {
+                Box(
                     modifier = Modifier
-                        .weight(1f)
+                        .offset(x = indicatorOffset)
+                        .width(tabWidth)
+                        .height(58.dp)
                         .clip(pill)
-                        .then(
-                            if (selected) {
-                                // 选中的 tab：一层均匀的淡主色玻璃 + 细描边，
-                                // 不做渐变，避免胶囊出现左边深右边浅的色块
-                                Modifier
-                                    .background(
-                                        DoukColors.accent.copy(
-                                            alpha = if (DoukColors.glass) 0.14f else 0.10f
-                                        ),
-                                        pill
-                                    )
-                                    .border(
-                                        1.dp,
-                                        DoukColors.accent.copy(alpha = if (DoukColors.glass) 0.26f else 0.18f),
-                                        pill
-                                    )
-                            } else Modifier
+                        .background(
+                            DoukColors.accent.copy(alpha = if (DoukColors.glass) 0.13f else 0.10f),
+                            pill
                         )
-                        .clickable(
-                            interactionSource = remember { MutableInteractionSource() },
-                            indication = null
-                        ) {
-                            // 已经停在这一页、又点的是「图库」，就弹「照片 / 相册」选择条
-                            if (selected && tab.route == "gallery") {
-                                onGalleryReselect()
-                            } else if (selected && tab.route == "device") {
-                                // 设备页的服务切换已经挪到照片角标，底栏再点保持原样不动作
-                            } else if (tab.route == "device") {
-                                // 「设备」是起始页：如果 restoreState，会把上次停在 control 的状态一起还原，
-                                // 表现就是点设备标签却回到控制页（有时像“设备页打不开”）。
-                                nav.navigate("device") {
-                                    popUpTo(nav.graph.findStartDestination().id) { inclusive = false }
-                                    launchSingleTop = true
-                                    restoreState = false
-                                }
-                            } else {
-                                nav.navigate(tab.route) {
-                                    popUpTo(nav.graph.findStartDestination().id) { saveState = true }
-                                    launchSingleTop = true
-                                    restoreState = true
+                        .border(
+                            1.dp,
+                            DoukColors.accent.copy(alpha = if (DoukColors.glass) 0.24f else 0.18f),
+                            pill
+                        )
+                )
+            }
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(58.dp),
+                horizontalArrangement = Arrangement.SpaceAround,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                tabs.forEach { tab ->
+                    val selected = current?.hierarchy?.any { it.route == tab.route } == true
+                    val iconScale by animateFloatAsState(
+                        targetValue = if (selected) 1.06f else 0.94f,
+                        animationSpec = spring(
+                            dampingRatio = 0.62f,
+                            stiffness = Spring.StiffnessMedium
+                        ),
+                        label = "dockIconScale"
+                    )
+                    val iconTint by animateColorAsState(
+                        targetValue = if (selected) DoukColors.accent
+                        else if (DoukColors.glass) DoukColors.textPrimary else DoukColors.textTertiary,
+                        animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
+                        label = "dockIconTint"
+                    )
+                    val labelTint by animateColorAsState(
+                        targetValue = if (selected) DoukColors.accent
+                        else if (DoukColors.glass) DoukColors.textPrimary else DoukColors.textSecondary,
+                        animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
+                        label = "dockLabelTint"
+                    )
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(pill)
+                            .clickable(
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null
+                            ) {
+                                // 已经停在这一页、又点的是「图库」，就弹「照片 / 相册」选择条
+                                if (selected && tab.route == "gallery") {
+                                    onGalleryReselect()
+                                } else if (selected && tab.route == "device") {
+                                    // 设备页再点一次「设备」：从底栏弹出连接方式卡
+                                    onDeviceReselect()
+                                } else if (tab.route == "device") {
+                                    // 「设备」是起始页：如果 restoreState，会把上次停在 control 的状态一起还原，
+                                    // 表现就是点设备标签却回到控制页（有时像“设备页打不开”）。
+                                    nav.navigate("device") {
+                                        popUpTo(nav.graph.findStartDestination().id) { inclusive = false }
+                                        launchSingleTop = true
+                                        restoreState = false
+                                    }
+                                } else {
+                                    nav.navigate(tab.route) {
+                                        popUpTo(nav.graph.findStartDestination().id) { saveState = true }
+                                        launchSingleTop = true
+                                        restoreState = true
+                                    }
                                 }
                             }
-                        }
-                        .padding(vertical = 8.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally
-                ) {
-                    Icon(
-                        imageVector = tab.icon,
-                        contentDescription = tab.label,
-                        tint = if (selected) DoukColors.accent else DoukColors.textTertiary,
-                        modifier = Modifier.size(22.dp)
-                    )
-                    Spacer(modifier = Modifier.height(3.dp))
-                    Text(
-                        text = tab.label,
-                        style = DoukType.tab,
-                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                        color = if (selected) DoukColors.accent else DoukColors.textSecondary
-                    )
+                            .padding(vertical = 6.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally
+                    ) {
+                        Icon(
+                            imageVector = tab.icon,
+                            contentDescription = tab.label,
+                            tint = iconTint,
+                            modifier = Modifier
+                                .size(22.dp)
+                                .graphicsLayer {
+                                    scaleX = iconScale
+                                    scaleY = iconScale
+                                }
+                        )
+                        Spacer(modifier = Modifier.height(3.dp))
+                        Text(
+                            text = tab.label,
+                            style = DoukType.tab,
+                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                            color = labelTint,
+                            maxLines = 1,
+                            softWrap = false,
+                            modifier = Modifier.padding(bottom = 1.dp)
+                        )
+                    }
                 }
             }
         }

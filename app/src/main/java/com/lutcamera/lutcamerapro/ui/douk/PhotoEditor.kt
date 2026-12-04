@@ -10,6 +10,18 @@ import android.provider.OpenableColumns
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.SizeTransform
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.border
@@ -95,6 +107,7 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
@@ -102,6 +115,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -156,6 +170,14 @@ internal data class EditState(
     val clarity: Float = 0f,
     val grain: Float = 0f,
     val denoise: Float = 0f,
+    /**
+     * AI 降噪强度 0..100。
+     *
+     * 和上面的「降噪」不是一回事：普通降噪是 3×3 均值，糊细节；
+     * 这里是 5×5 保边（双边）滤波，按像素差的相似度加权，
+     * 平坦区磨平、边缘和纹理留住，RAW 底座上跑等于在传感器噪声层面处理。
+     */
+    val aiDenoise: Float = 0f,
     /** HSL：色相 -180..180，饱和度 / 明度 -100..100；hslRange 是 6 个目标色相之一 */
     val hslHue: Float = 0f,
     val hslSat: Float = 0f,
@@ -221,6 +243,7 @@ private val ADJUSTS = listOf(
     AdjustItem("清晰度", Icons.Rounded.Details, { it.clarity }) { s, v -> s.copy(clarity = v) },
     AdjustItem("颗粒", Icons.Rounded.Grain, { it.grain }) { s, v -> s.copy(grain = v) },
     AdjustItem("降噪", Icons.Rounded.BlurOn, { it.denoise }) { s, v -> s.copy(denoise = v) },
+    AdjustItem("AI 降噪", Icons.Rounded.BlurOn, { it.aiDenoise }) { s, v -> s.copy(aiDenoise = v) },
     // HDR 收进「调节」，只留一个强度滑块；其余层次/柔光/暗部/色彩不再对外开放
     AdjustItem("HDR 强度", Icons.Rounded.HdrOn, { it.hdrStrength }) { s, v -> s.copy(hdrStrength = v) },
     AdjustItem("HSL", Icons.Rounded.Gradient, { 0f }, { s, _ -> s }),
@@ -231,7 +254,7 @@ private val ADJUSTS = listOf(
 private val ADJUST_GROUPS: List<Pair<String, List<String>>> = listOf(
     "光效" to listOf("曝光", "亮度", "对比度", "高光", "阴影"),
     "色彩" to listOf("饱和度", "自然饱和度", "色温", "色调", "HSL", "曲线"),
-    "细节" to listOf("锐化", "清晰度", "颗粒", "降噪"),
+    "细节" to listOf("锐化", "清晰度", "颗粒", "降噪", "AI 降噪"),
     "HDR" to listOf("HDR 强度")
 )
 
@@ -381,6 +404,9 @@ private const val MAX_EDIT_DECODE_SIDE = 7300
  */
 private const val RAW_PREVIEW_SIDE = 2800
 
+/** RAW 内嵌的灵活颜色匹配结果：名称来自文件，entry 是资源库里同一支滤镜（没有就只提示名称）。 */
+private data class RawFlexibleMatch(val photoName: String, val entry: FilterEntry?)
+
 /** 一次预览渲染请求；seq 用来丢弃已经过期的结果，避免画面倒退。 */
 private data class RenderRequest(
     val seq: Int,
@@ -491,6 +517,11 @@ internal fun PhotoEditorScreen(
         )
     }
     var editSource by remember(item.stableKey) { mutableStateOf(source) }
+    val isRawSource = srcFormat == "RAW" || srcFormat in rawExts
+    // 当前 RAW 里检测到的尼康灵活颜色：用于在滤镜页提示「这张图用的是哪一支」
+    var rawFlexible by remember(item.stableKey, srcFormat) {
+        mutableStateOf<RawFlexibleMatch?>(null)
+    }
     // 同一张同时有 JPG 和 RAW、且设置里没指定默认格式时，进编辑先问一句用哪种
     var showSourceSheet by remember(item.stableKey) {
         mutableStateOf(availableFormats.size > 1 && DoukPrefs.defaultEditFormat.isBlank())
@@ -647,7 +678,16 @@ internal fun PhotoEditorScreen(
         }
     }
 
-    // 预览：拖动时用 560px 底座快算、跳过细节滤镜；松手立刻换高清底座补一张
+    // RAW 专属：尼康 NEF 里如果记录了「灵活颜色」名称，就在滤镜页提示用的是哪一支
+    LaunchedEffect(item.stableKey, srcFormat, filterEntries) {
+        rawFlexible = null
+        if (!isRawSource) return@LaunchedEffect
+        val file = withContext(Dispatchers.IO) { resolveSourceFile(item, srcFormat) }
+            ?: return@LaunchedEffect
+        rawFlexible = withContext(Dispatchers.IO) {
+            detectRawFlexibleProfile(context, file, filterEntries)
+        }
+    }    // 预览：拖动时用 560px 底座快算、跳过细节滤镜；松手立刻换高清底座补一张
     val renderState = if (state.cropFree && tab == "裁剪") {
         state.copy(
             cropFree = false,
@@ -739,13 +779,18 @@ internal fun PhotoEditorScreen(
             cachedLayer
         } else withContext(Dispatchers.Default) {
             val sourceFile = resolveSourceFile(item, srcFormat)
-            // RAW：直接读传感器 CFA 原始数据生成 GainMap，不再用内嵌 JPEG 反推。
+            // RAW 走传感器原始像素生成 GainMap，不是 SDR 反推：
+            // 原始数据里高光还有 2~3 档余量，抬起来是真材实料。RAW 的余量比 JPG 多，
+            // 所以这里的上限和参与扩展的高光起点都比 JPG 那套更激进一点，
+            // 否则在 RAW 上滑到 100 也看不出差别（就是之前「开着 HDR 像没开」的原因）。
+            val rawBoost = 1f + 3.6f
+            val rawHighlightStart = 0.45f
             val rawLayer = if (
                 sourceFile != null &&
                 ImageDecode.isRawFile(sourceFile.name) &&
                 geometryNeutral(state)
             ) {
-                RawDecode.hdrGain(sourceFile, 1024, baseBoost, highlightStart)?.let { raw ->
+                RawDecode.hdrGain(sourceFile, 1024, rawBoost, rawHighlightStart)?.let { raw ->
                     HdrPreviewLayer(
                         gain = raw.gain,
                         ratioMax = raw.ratioMax,
@@ -935,6 +980,8 @@ internal fun PhotoEditorScreen(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)
     ) {
+        // 编辑器打开/退出也走窗口淡入淡出，不会整屏硬切。
+        DoukDialogWindowAnimations(com.lutcamera.lutcamerapro.R.style.DoukDialogWindowAnimation)
         // 编辑器是浅色独立窗口，系统状态栏/导航栏图标必须强制深色；
         // 否则 App 处于深色主题时，这里会白图标压白底，看起来“上下不一致”。
         val dialogView = LocalView.current
@@ -1349,7 +1396,8 @@ internal fun PhotoEditorScreen(
                             strokeWidth = 1.5.dp
                         )
                     }
-                    if (hdrPreview && tab != "HDR") {
+                    // 画面左下角的小 HDR 卡片：点一下就切换 HDR 预览（和顶部「编辑」旁的 HDR 同源）
+                    if (tab != "HDR") {
                         Row(
                             modifier = Modifier
                                 .align(Alignment.BottomStart)
@@ -1358,9 +1406,17 @@ internal fun PhotoEditorScreen(
                                 .background(Color.Black.copy(alpha = 0.55f))
                                 .border(
                                     0.7.dp,
-                                    EditorPalette.accent.copy(alpha = 0.45f),
+                                    if (hdrEnabled) EditorPalette.accent.copy(alpha = 0.55f)
+                                    else Color.White.copy(alpha = 0.16f),
                                     RoundedCornerShape(percent = 50)
                                 )
+                                .clickable {
+                                    val next = !hdrEnabled
+                                    hdrEnabled = next
+                                    hdrPreview = next
+                                    exportHdr = next
+                                    hdrPrefs.edit().putBoolean("hdr_on", next).apply()
+                                }
                                 .padding(horizontal = 7.dp, vertical = 3.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(4.dp)
@@ -1369,45 +1425,16 @@ internal fun PhotoEditorScreen(
                                 modifier = Modifier
                                     .size(5.dp)
                                     .clip(CircleShape)
-                                    .background(EditorPalette.accent)
+                                    .background(
+                                        if (hdrEnabled) EditorPalette.accent
+                                        else Color.White.copy(alpha = 0.35f)
+                                    )
                             )
-                            Text("HDR", fontSize = 8.sp, color = Color.White)
-                        }
-                    }
-                    // 画面右上角的 HDR 预览总开关：常驻可见，不用先点进「HDR」工具页才找得到。
-                    // 关掉后预览回 SDR，导出也不写 GainMap；一部分用户就是不要 HDR。
-                    Row(
-                        modifier = Modifier
-                            .align(Alignment.TopEnd)
-                            .padding(top = 4.dp, end = 2.dp)
-                            .clip(RoundedCornerShape(percent = 50))
-                            .background(EditorPalette.panelRaised.copy(alpha = 0.94f))
-                            .border(
-                                0.9.dp,
-                                if (hdrEnabled) EditorPalette.accent.copy(alpha = 0.6f) else EditorPalette.line,
-                                RoundedCornerShape(percent = 50)
+                            Text(
+                                "HDR",
+                                fontSize = 8.sp,
+                                color = if (hdrEnabled) Color.White else Color.White.copy(alpha = 0.55f)
                             )
-                            .clickable {
-                                val next = !hdrEnabled
-                                hdrEnabled = next
-                                hdrPreview = next
-                                exportHdr = next
-                                hdrPrefs.edit().putBoolean("hdr_on", next).apply()
-                            }
-                            .padding(start = 9.dp, end = 4.dp, top = 2.dp, bottom = 2.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            if (hdrEnabled) "HDR 预览 · 开" else "HDR 预览 · 关",
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = if (hdrEnabled) EditorPalette.accent else EditorPalette.dim
-                        )
-                        StudioSwitch(hdrEnabled, android.os.Build.VERSION.SDK_INT >= 34) { on ->
-                            hdrEnabled = on
-                            hdrPreview = on
-                            exportHdr = on
-                            hdrPrefs.edit().putBoolean("hdr_on", on).apply()
                         }
                     }
                 }
@@ -1440,17 +1467,6 @@ internal fun PhotoEditorScreen(
                             .padding(horizontal = 16.dp, vertical = 1.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text(
-                            when (tab) {
-                                "HDR" -> "HDR 高光"
-                                "滤镜" -> "滤镜与 LUT"
-                                "调节" -> "光效 / 色彩 / 细节 / HDR"
-                                else -> "画幅与旋转"
-                            },
-                            fontSize = 10.sp,
-                            color = EditorPalette.muted,
-                            letterSpacing = 0.4.sp
-                        )
                         Spacer(modifier = Modifier.weight(1f))
                         if (working && highQualityPreview) {
                             Text("渲染中", fontSize = 9.sp, color = EditorPalette.dim)
@@ -1505,14 +1521,27 @@ internal fun PhotoEditorScreen(
                         }
                     }
 
+                    AnimatedContent(
+                        targetState = tab,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .weight(1f),
+                        transitionSpec = {
+                            (fadeIn(tween(durationMillis = 170)) +
+                                slideInHorizontally(tween(durationMillis = 210)) { it / 10 }) togetherWith
+                                (fadeOut(tween(durationMillis = 120)) +
+                                    slideOutHorizontally(tween(durationMillis = 160)) { -it / 14 }) using
+                                SizeTransform(clip = false)
+                        },
+                        label = "editorTab"
+                    ) { currentTab ->
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .weight(1f)
                             .verticalScroll(rememberScrollState())
                             .padding(start = 14.dp, end = 14.dp, top = 5.dp, bottom = 84.dp)
                     ) {
-                        when (tab) {
+                        when (currentTab) {
                             "裁剪" -> StudioCropPanel(
                                 state = state,
                                 onState = { push(it) },
@@ -1592,9 +1621,64 @@ internal fun PhotoEditorScreen(
                             }
 
                             "滤镜" -> {
-                                val categories = (listOf("全部", "自带", "LUT") +
+                                // RAW 内嵌的灵活颜色：告诉用户这张图用的是哪一支，并允许一键套用
+                                rawFlexible?.let { match ->
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(bottom = 5.dp)
+                                            .clip(RoundedCornerShape(12.dp))
+                                            .background(DoukColors.accentSoft)
+                                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                "这张 RAW 使用灵活颜色",
+                                                fontSize = 10.sp,
+                                                color = DoukColors.textSecondary
+                                            )
+                                            Text(
+                                                match.photoName,
+                                                fontSize = 11.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = DoukColors.textPrimary,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                        val entry = match.entry
+                                        if (entry != null) {
+                                            Text(
+                                                if (state.filter == entry.id) "已套用" else "套用",
+                                                fontSize = 11.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = DoukColors.accent,
+                                                modifier = Modifier
+                                                    .clip(RoundedCornerShape(percent = 50))
+                                                    .clickable(enabled = state.filter != entry.id) {
+                                                        push(
+                                                            state.copy(
+                                                                filter = entry.id,
+                                                                filterAmount = 100f
+                                                            )
+                                                        )
+                                                    }
+                                                    .padding(horizontal = 10.dp, vertical = 5.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                                // 没有 LUT 文件时不显示「LUT」分类，避免点进去只有一张空卡
+                                val hasLutFiles = filterEntries.any { it.kind == "LUT" }
+                                val categories = (listOf("全部", "自带") +
+                                    (if (hasLutFiles) listOf("LUT") else emptyList()) +
                                     filterEntries.map { it.category }.filter { it != "自带" })
                                     .distinct()
+                                // 当前分类刚好是空的（比如删光了 LUT），自动回落到「全部」
+                                LaunchedEffect(categories, filterCategory) {
+                                    if (filterCategory !in categories) filterCategory = "全部"
+                                }
                                 Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
@@ -1618,7 +1702,17 @@ internal fun PhotoEditorScreen(
                                     entries = shownEntries,
                                     current = state.filter,
                                     thumbs = filterThumbs,
-                                    onPick = { entry -> push(state.copy(filter = entry.id)) },
+                                    // RAW 换滤镜时直接给满强度：RAW 底子更平，
+                                    // 沿用 JPG 上压低过的强度会把风格效果冲淡。
+                                    onPick = { entry ->
+                                        push(
+                                            state.copy(
+                                                filter = entry.id,
+                                                filterAmount = if (isRawSource) 100f
+                                                else state.filterAmount
+                                            )
+                                        )
+                                    },
                                     onImport = { lutPicker.launch("*/*") }
                                 )
                                 StudioValueSlider(
@@ -1654,6 +1748,7 @@ internal fun PhotoEditorScreen(
                                 onStateCommit = { commit() }
                             )
                         }
+                    }
                     }
                     Box(
                         modifier = Modifier
@@ -1699,7 +1794,11 @@ internal fun PhotoEditorScreen(
             }
 
             if (showSourceSheet) {
-                AlertDialog(
+                // 同一张照片可能同时有 JPG/HEIF 和 RAW：只给左右两个选项，不再列出
+                // 具体是 .JPG 还是 .HIF，也不放「取消」——点哪个就用哪个。
+                val jpgLike = availableFormats.firstOrNull { it !in rawExts }
+                val rawLike = availableFormats.firstOrNull { it in rawExts }
+                DoukAlertDialog(
                     onDismissRequest = { showSourceSheet = false },
                     containerColor = EditorPalette.panel,
                     title = {
@@ -1711,30 +1810,33 @@ internal fun PhotoEditorScreen(
                         )
                     },
                     text = {
-                        Column {
-                            availableFormats.forEach { f ->
-                                Text(
-                                    f,
-                                    fontSize = 13.sp,
-                                    color = if (f == srcFormat) EditorPalette.accent else EditorPalette.muted,
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clip(RoundedCornerShape(8.dp))
-                                        .clickable {
-                                            srcFormat = f
-                                            showSourceSheet = false
-                                        }
-                                        .padding(horizontal = 8.dp, vertical = 10.dp)
-                                )
+                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            SourceFormatCard(
+                                label = "JPG/HEIF",
+                                hint = jpgLike ?: "无此格式",
+                                active = srcFormat == jpgLike,
+                                enabled = jpgLike != null
+                            ) {
+                                if (jpgLike != null) {
+                                    srcFormat = jpgLike
+                                    showSourceSheet = false
+                                }
+                            }
+                            SourceFormatCard(
+                                label = "RAW",
+                                hint = rawLike ?: "无此格式",
+                                active = srcFormat == rawLike,
+                                enabled = rawLike != null
+                            ) {
+                                if (rawLike != null) {
+                                    srcFormat = rawLike
+                                    showSourceSheet = false
+                                }
                             }
                         }
                     },
                     confirmButton = {},
-                    dismissButton = {
-                        androidx.compose.material3.TextButton(onClick = { showSourceSheet = false }) {
-                            Text("取消", color = EditorPalette.muted)
-                        }
-                    }
+                    dismissButton = {}
                 )
             }
 
@@ -1835,11 +1937,27 @@ private fun StudioToolBar(current: String, onPick: (String) -> Unit) {
     ) {
         EDITOR_TABS.forEach { tool ->
             val active = current == tool.name
+            val activeTint by animateColorAsState(
+                targetValue = if (active) EditorPalette.accent else EditorPalette.muted,
+                animationSpec = spring(stiffness = androidx.compose.animation.core.Spring.StiffnessMediumLow),
+                label = "editorToolTint"
+            )
+            val labelScale by animateFloatAsState(
+                targetValue = if (active) 1f else 0.96f,
+                animationSpec = spring(
+                    dampingRatio = 0.62f,
+                    stiffness = androidx.compose.animation.core.Spring.StiffnessMedium
+                ),
+                label = "editorToolScale"
+            )
             Column(
                 modifier = Modifier
                     .weight(1f)
+                    .graphicsLayer {
+                        scaleX = labelScale
+                        scaleY = labelScale
+                    }
                     .clip(RoundedCornerShape(15.dp))
-                    .background(if (active) EditorPalette.accentSoft else Color.Transparent)
                     .clickable { onPick(tool.name) }
                     .padding(vertical = 6.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
@@ -1848,7 +1966,7 @@ private fun StudioToolBar(current: String, onPick: (String) -> Unit) {
                 Icon(
                     tool.icon,
                     contentDescription = tool.name,
-                    tint = if (active) EditorPalette.accent else EditorPalette.muted,
+                    tint = activeTint,
                     modifier = Modifier.size(20.dp)
                 )
                 Text(
@@ -1856,13 +1974,6 @@ private fun StudioToolBar(current: String, onPick: (String) -> Unit) {
                     fontSize = 10.sp,
                     fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
                     color = if (active) EditorPalette.text else EditorPalette.muted
-                )
-                Box(
-                    modifier = Modifier
-                        .width(18.dp)
-                        .height(2.dp)
-                        .clip(RoundedCornerShape(percent = 50))
-                        .background(if (active) EditorPalette.accent else Color.Transparent)
                 )
             }
         }
@@ -1978,17 +2089,12 @@ private fun StudioRatioChip(
     active: Boolean,
     onClick: () -> Unit
 ) {
+    val shape = RoundedCornerShape(11.dp)
     Row(
         modifier = Modifier
             .width(62.dp)
             .height(38.dp)
-            .clip(RoundedCornerShape(11.dp))
-            .background(if (active) EditorPalette.accentSoft else EditorPalette.panelRaised)
-            .border(
-                if (active) 1.dp else 0.7.dp,
-                if (active) EditorPalette.accent else EditorPalette.line,
-                RoundedCornerShape(11.dp)
-            )
+            .studioGlassFace(shape, active)
             .clickable(onClick = onClick),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.Center
@@ -2011,12 +2117,11 @@ private fun StudioRatioChip(
 
 @Composable
 private fun StudioActionPill(label: String, icon: ImageVector, onClick: () -> Unit) {
+    val shape = RoundedCornerShape(percent = 50)
     Row(
         modifier = Modifier
             .height(34.dp)
-            .clip(RoundedCornerShape(percent = 50))
-            .background(EditorPalette.panelRaised)
-            .border(0.7.dp, EditorPalette.line, RoundedCornerShape(percent = 50))
+            .studioGlassFace(shape, false)
             .clickable(onClick = onClick)
             .padding(horizontal = 11.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -2076,17 +2181,12 @@ private fun StudioAdjustChip(
     onPick: (AdjustItem) -> Unit
 ) {
     val changed = abs(item.get(state)) > 0.5f
+    val shape = RoundedCornerShape(12.dp)
     Column(
         modifier = Modifier
             .width(62.dp)
             .height(54.dp)
-            .clip(RoundedCornerShape(12.dp))
-            .background(if (active) EditorPalette.accentSoft else EditorPalette.panelRaised)
-            .border(
-                if (active) 1.dp else 0.7.dp,
-                if (active) EditorPalette.accent else EditorPalette.line,
-                RoundedCornerShape(12.dp)
-            )
+            .studioGlassFace(shape, active)
             .clickable { onPick(item) }
             .padding(vertical = 5.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
@@ -2948,7 +3048,7 @@ private fun ExportSheet(
     onDismiss: () -> Unit,
     onConfirm: () -> Unit
 ) {
-    AlertDialog(
+    DoukAlertDialog(
         onDismissRequest = onDismiss,
         containerColor = Color.White,
         title = { Text("导出设置", fontSize = 15.sp, fontWeight = FontWeight.SemiBold) },
@@ -3208,12 +3308,28 @@ private fun AdjustSlider(
                     val cy = size.height - trackHeight / 2f - with(density) { 2.dp.toPx() }
                     val fraction = ((value - range.start) / (range.endInclusive - range.start)).coerceIn(0f, 1f)
                     val cx = padPx + fraction * (size.width - padPx * 2f)
-                    drawRoundRect(
-                        color = Color(0xFFE7E7E7),
-                        topLeft = Offset(0f, cy - trackHeight / 2f),
-                        size = Size(size.width, trackHeight),
-                        cornerRadius = androidx.compose.ui.geometry.CornerRadius(trackHeight / 2f)
-                    )
+                    val gradient = colorTrackGradient(item.label)
+                    if (gradient != null) {
+                        // 色彩类滑杆给一条语义渐变轨道（灰→艳、冷→暖、绿→品红），
+                        // 拖到哪一段一眼就能看出会往哪个方向偏。
+                        drawRoundRect(
+                            brush = Brush.horizontalGradient(
+                                colors = gradient,
+                                startX = 0f,
+                                endX = size.width
+                            ),
+                            topLeft = Offset(0f, cy - trackHeight / 2f),
+                            size = Size(size.width, trackHeight),
+                            cornerRadius = androidx.compose.ui.geometry.CornerRadius(trackHeight / 2f)
+                        )
+                    } else {
+                        drawRoundRect(
+                            color = Color(0xFFE7E7E7),
+                            topLeft = Offset(0f, cy - trackHeight / 2f),
+                            size = Size(size.width, trackHeight),
+                            cornerRadius = androidx.compose.ui.geometry.CornerRadius(trackHeight / 2f)
+                        )
+                    }
                     drawCircle(Color.White, radius = thumbRadius, center = Offset(cx, cy))
                     drawCircle(
                         color = Color(0xFFE08A2E),
@@ -3228,9 +3344,108 @@ private fun AdjustSlider(
     }
 }
 
+/**
+ * 编辑器里按钮小卡的统一「玻璃面」。
+ *
+ * 编辑器是浅色暖白底，不能用 Backdrop 做真折射（小控件太多，逐块取样会掉帧），
+ * 所以用固定的做法：外投影 + 半透明白填充 + 顶部一道亮边 + 底部收暗，
+ * 冷眼看上去就是一块压在纸面上的薄玻璃。
+ */
+private fun Modifier.studioGlassFace(shape: RoundedCornerShape, active: Boolean): Modifier {
+    val fill = if (active) {
+        Brush.verticalGradient(
+            listOf(
+                Color(0xFFFFF4E8),
+                Color(0xFFFFE3C6)
+            )
+        )
+    } else {
+        Brush.verticalGradient(
+            listOf(
+                Color.White.copy(alpha = 0.97f),
+                Color.White.copy(alpha = 0.72f)
+            )
+        )
+    }
+    val edge = if (active) {
+        Brush.verticalGradient(
+            listOf(EditorPalette.accent, EditorPalette.accent.copy(alpha = 0.45f))
+        )
+    } else {
+        Brush.verticalGradient(
+            listOf(Color.White, Color(0xFFD9D9D9).copy(alpha = 0.85f))
+        )
+    }
+    // 顶部高光：白色细线压在最上面，模拟玻璃边缘的反光
+    val topHighlight = Brush.verticalGradient(
+        listOf(Color.White.copy(alpha = 0.90f), Color.White.copy(alpha = 0.16f), Color.Transparent),
+        startY = 0f,
+        endY = 46f
+    )
+    // 底部微暗：玻璃下沿的厚度感，没有这层整块小卡会显得像贴纸
+    val bottomShade = Brush.verticalGradient(
+        listOf(Color.Transparent, Color.Black.copy(alpha = 0.05f)),
+        startY = 60f,
+        endY = 200f
+    )
+    return this
+        .shadow(2.5.dp, shape, clip = false, ambientColor = Color(0x14000000), spotColor = Color(0x24000000))
+        .clip(shape)
+        .background(fill)
+        .background(topHighlight)
+        .background(bottomShade)
+        .border(if (active) 1.dp else 0.8.dp, edge, shape)
+}
+
+/** 编辑源格式二选一的大卡：左边 JPG/HEIF，右边 RAW。 */
+@Composable
+private fun SourceFormatCard(
+    label: String,
+    hint: String,
+    active: Boolean,
+    enabled: Boolean,
+    onClick: () -> Unit
+) {
+    val shape = RoundedCornerShape(14.dp)
+    Column(
+        modifier = Modifier
+            .width(132.dp)
+            .studioGlassFace(shape, active)
+            .then(if (enabled) Modifier.clickable(onClick = onClick) else Modifier)
+            .padding(horizontal = 12.dp, vertical = 14.dp),
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Text(
+            label,
+            fontSize = 15.sp,
+            fontWeight = FontWeight.SemiBold,
+            color = if (!enabled) EditorPalette.muted.copy(alpha = 0.5f)
+            else if (active) EditorPalette.accent else EditorPalette.text
+        )
+        Spacer(modifier = Modifier.height(4.dp))
+        Text(
+            hint,
+            fontSize = 10.sp,
+            color = EditorPalette.muted.copy(alpha = if (enabled) 1f else 0.45f)
+        )
+    }
+}
+
 private fun formatAdjust(v: Float): String {
     val rounded = v.roundToInt()
     return if (rounded > 0) "+$rounded" else rounded.toString()
+}
+
+/**
+ * 色彩类调节项的轨道渐变。
+ * 没有对应语义的滑杆返回 null，仍用原来的浅灰轨道。
+ */
+private fun colorTrackGradient(label: String): List<Color>? = when (label) {
+    "饱和度" -> listOf(Color(0xFFBDBDBD), Color(0xFFE0563C))
+    "自然饱和度" -> listOf(Color(0xFFBDBDBD), Color(0xFF3FA46A))
+    "色温" -> listOf(Color(0xFF5B8DFF), Color(0xFFE2E2E2), Color(0xFFFFA33C))
+    "色调" -> listOf(Color(0xFF35B36B), Color(0xFFE2E2E2), Color(0xFFE055C8))
+    else -> null
 }
 
 /** 调节分组文字 + 带图标的功能卡；选中卡用橙框，改过值时在图标位显示数值。 */
@@ -4178,6 +4393,276 @@ private fun decodeSampledForEdit(file: File, maxSide: Int): Bitmap? {
     return bitmap
 }
 
+/**
+ * 从 NEF/NRW 里找尼康记录的灵活颜色名称。
+ * 相机通常把 Picture Control 名称写进 MakerNote / XMP 字符串，而 Android 没有公开标签，
+ * 所以这里用资源库里灵活颜色的内部名去比对文件头尾的 ASCII 段：
+ * 命中就返回对应滤镜，没命中就返回 null（不猜、不乱套）。
+ */
+private fun detectRawFlexibleProfile(
+    context: android.content.Context,
+    file: File,
+    entries: List<FilterEntry>
+): RawFlexibleMatch? {
+    // 优先读 Nikon MakerNote 0x0023：里面同时写了自定义名称和 FLEXIBLE COLOR 标记，
+    // 比按文件名去扫整份 RAW 更准，也能识别资源库里没有的原厂灵活颜色。
+    val maker = readNikonFlexibleFromMakerNote(file)
+    if (maker != null && !maker.second) return null
+    val makerName = maker?.first?.takeIf { it.isNotBlank() }
+
+    val candidates = entries.filter {
+        it.id.startsWith("res:") && it.id.substringAfterLast('.').lowercase() in setOf("np3", "ncp", "np2")
+    }.mapNotNull { entry ->
+        val resource = DoukPrefs.importedResources(context).firstOrNull { "res:${it.name}" == entry.id }
+            ?: return@mapNotNull null
+        val bytes = runCatching { resource.readBytes() }.getOrNull() ?: return@mapNotNull null
+        if (!runCatching { PictureControlCodec.isFlexibleColor(bytes) }.getOrDefault(false)) {
+            return@mapNotNull null
+        }
+        val internal = runCatching {
+            PictureControlCodec.fromNikonFile(
+                resource, entry.label, preferFileFallback = false, allowFlexible = true
+            )?.name
+        }.getOrNull()
+        val names = linkedSetOf<String>()
+        if (!makerName.isNullOrBlank()) names += makerName
+        if (entry.label.isNotBlank()) names += entry.label
+        if (resource.nameWithoutExtension.isNotBlank()) names += resource.nameWithoutExtension
+        if (!internal.isNullOrBlank()) names += internal
+        val display = makerName ?: internal?.takeIf { it.isNotBlank() } ?: entry.label
+        Triple(entry, names.toList(), display)
+    }.filter { it.second.isNotEmpty() }
+
+    if (!makerName.isNullOrBlank() && candidates.isEmpty()) {
+        // 能读出名称但资源库没有同一支：只提示名称，不给“套用”按钮
+        return RawFlexibleMatch(makerName, null)
+    }
+
+    if (!makerName.isNullOrBlank()) {
+        val normMaker = normalizeProfileName(makerName)
+        val exact = candidates.firstOrNull { (_, names, _) ->
+            names.any { normalizeProfileName(it) == normMaker }
+        }
+        if (exact != null) {
+            val (entry, _, display) = exact
+            return RawFlexibleMatch(display, entry)
+        }
+    }
+
+    if (candidates.isEmpty()) return null
+
+    val length = runCatching { file.length() }.getOrDefault(0L)
+    if (length <= 0L) return null
+    val segment = 8L * 1024 * 1024
+    val parts = buildList {
+        add(0L to minOf(segment, length))
+        if (length > segment) {
+            val start = maxOf(0L, length - segment)
+            add(start to (length - start))
+        }
+    }
+    for ((offset, size) in parts) {
+        val data = runCatching {
+            java.io.RandomAccessFile(file, "r").use { raf ->
+                raf.seek(offset)
+                val bytes = ByteArray(size.toInt())
+                var read = 0
+                while (read < bytes.size) {
+                    val n = raf.read(bytes, read, bytes.size - read)
+                    if (n <= 0) break
+                    read += n
+                }
+                if (read == bytes.size) bytes else bytes.copyOf(read)
+            }
+        }.getOrNull() ?: continue
+        for ((entry, names, display) in candidates) {
+            if (names.any { data.containsAscii(it) }) {
+                return RawFlexibleMatch(display, entry)
+            }
+        }
+        // MakerNote 解析不到时，直接从 RAW 里的 `FLEXIBLE COLOR` 标记反查名称；
+        // 能读到名称就先显示名称，资源库有同一支再给「套用」按钮。
+        val scannedName = findFlexibleProfileNameInChunk(data)
+        if (scannedName != null) {
+            val norm = normalizeProfileName(scannedName)
+            val hit = candidates.firstOrNull { (_, names, _) ->
+                names.any { normalizeProfileName(it) == norm }
+            }
+            return if (hit != null) RawFlexibleMatch(scannedName, hit.first)
+            else RawFlexibleMatch(scannedName, null)
+        }
+        // 没有任何可匹配的资源库名称，但文件里确实写了灵活颜色：至少告诉用户这件事实
+        if (data.containsAscii("Camera Flexible Color") || data.containsAscii("FLEXIBLE COLOR")) {
+            return RawFlexibleMatch("尼康灵活颜色", null)
+        }
+    }
+    return null
+}
+
+private fun normalizeProfileName(name: String): String =
+    name.lowercase().filter { it.isLetterOrDigit() }
+
+/**
+ * 解析 Nikon MakerNote 0x0023：数据形如
+ * `03 10 03 10` + 自定义名称 + 零填充 + `FLEXIBLE COLOR`。
+ * 返回 (名称, 是否灵活颜色)；不是尼康或解析失败返回 null。
+ */
+private fun readNikonFlexibleFromMakerNote(file: File): Pair<String, Boolean>? {
+    val bytes = runCatching {
+        androidx.exifinterface.media.ExifInterface(file.absolutePath)
+            .getAttributeBytes(androidx.exifinterface.media.ExifInterface.TAG_MAKER_NOTE)
+    }.getOrNull() ?: return null
+    if (bytes.size < 32) return null
+    val tiffBase = if (bytes[0].toInt() == 'N'.code && bytes[1].toInt() == 'i'.code) {
+        if (bytes[10].toInt() == 'I'.code || bytes[10].toInt() == 'M'.code) 10 else return null
+    } else if (bytes[0].toInt() == 'I'.code || bytes[0].toInt() == 'M'.code) {
+        0
+    } else {
+        return null
+    }
+    val little = bytes[tiffBase].toInt() == 'I'.code
+    fun u16(off: Int): Int {
+        if (off + 1 >= bytes.size) return 0
+        return if (little) (bytes[off].toInt() and 0xFF) or ((bytes[off + 1].toInt() and 0xFF) shl 8)
+        else ((bytes[off].toInt() and 0xFF) shl 8) or (bytes[off + 1].toInt() and 0xFF)
+    }
+    fun u32(off: Int): Int {
+        if (off + 3 >= bytes.size) return 0
+        return if (little) {
+            (bytes[off].toInt() and 0xFF) or ((bytes[off + 1].toInt() and 0xFF) shl 8) or
+                ((bytes[off + 2].toInt() and 0xFF) shl 16) or ((bytes[off + 3].toInt() and 0xFF) shl 24)
+        } else {
+            ((bytes[off].toInt() and 0xFF) shl 24) or ((bytes[off + 1].toInt() and 0xFF) shl 16) or
+                ((bytes[off + 2].toInt() and 0xFF) shl 8) or (bytes[off + 3].toInt() and 0xFF)
+        }
+    }
+    val ifd = tiffBase + u32(tiffBase + 4)
+    if (ifd <= 0 || ifd + 2 >= bytes.size) return null
+    val count = u16(ifd)
+    for (i in 0 until count) {
+        val entry = ifd + 2 + i * 12
+        if (entry + 12 >= bytes.size) break
+        val tag = u16(entry)
+        if (tag != 0x0023) continue
+        val type = u16(entry + 2)
+        val n = u32(entry + 4)
+        if (n <= 0) continue
+        val dataStart = if (type == 7 && n > 4) tiffBase + u32(entry + 8) else entry + 8
+        if (dataStart < 0 || dataStart >= bytes.size) continue
+        val data = bytes.copyOfRange(dataStart, minOf(dataStart + n, bytes.size))
+        val tokens = mutableListOf<String>()
+        val current = StringBuilder()
+        data.forEach { b ->
+            val c = b.toInt() and 0xFF
+            if (c in 0x20..0x7E) {
+                current.append(c.toChar())
+            } else if (current.isNotEmpty()) {
+                if (current.length >= 3) tokens += current.toString()
+                current.clear()
+            }
+        }
+        if (current.length >= 3) tokens += current.toString()
+        val flexible = tokens.any { it.equals("FLEXIBLE COLOR", ignoreCase = true) }
+        if (!flexible) return null
+        val name = tokens.asSequence()
+            .mapNotNull { cleanFlexibleProfileToken(it) }
+            .firstOrNull() ?: return "" to true
+        return name to true
+    }
+    return null
+}
+
+/**
+ * 尼康把自定义名称写在 `03100310Nature_Links` 这种带二进制前缀的字符串里。
+ * 直接按前缀过滤会把名称一起丢掉，这里只剥掉开头的十六进制/数字前缀，
+ * 再把 FLEXIBLE COLOR、相机通用值等噪声排除。
+ */
+private fun cleanFlexibleProfileToken(raw: String): String? {
+    val token = raw.trim()
+    if (token.length < 3) return null
+    var start = 0
+    while (start < token.length && token[start].isDigit()) start++
+    val name = token.substring(start).trim()
+    if (name.length !in 2..40 || name.none { it.isLetter() }) return null
+    val lower = name.lowercase()
+    if (lower in setOf(
+            "flexible color", "camera flexible color", "camera", "picture control",
+            "raw", "normal", "auto", "auto1", "neutral", "monochrome", "standard", "vivid"
+        )
+    ) return null
+    return name
+}
+
+/**
+ * 不依赖 ExifInterface 的兜底：直接在 RAW 头尾找 `FLEXIBLE COLOR` 标记，
+ * 再取标记前面的连续可打印串。实测 Z50II 的 NEF 在标记前写着
+ * `03100310Nature_Links`，这里能还原出真正的灵活颜色名称。
+ */
+private fun findFlexibleProfileNameInChunk(data: ByteArray): String? {
+    val flag = "FLEXIBLE COLOR"
+    var from = 0
+    while (true) {
+        val idx = indexOfAscii(data, flag, from)
+        if (idx < 0) return null
+        var start = idx - 1
+        while (start > 0 && isPrintableAscii(data[start - 1])) start--
+        // 可打印区里可能连着别的字段（如 `8086819 0200 03100310Nature_Links`），
+        // 名称是紧挨标记的最后一个空格分隔片段。
+        val run = String(data, start, idx - start, Charsets.US_ASCII).trimEnd()
+        val token = run.substringAfterLast(' ')
+        val name = cleanFlexibleProfileToken(token)
+        if (name != null) return name
+        from = idx + flag.length
+    }
+}
+
+private fun indexOfAscii(data: ByteArray, text: String, fromIndex: Int = 0): Int {
+    if (text.isEmpty() || data.size < text.length) return -1
+    val first = text[0].code.toByte()
+    var i = fromIndex.coerceAtLeast(0)
+    val last = data.size - text.length
+    while (i <= last) {
+        if (data[i] == first) {
+            var matched = true
+            for (j in 1 until text.length) {
+                if (data[i + j] != text[j].code.toByte()) {
+                    matched = false
+                    break
+                }
+            }
+            if (matched) return i
+        }
+        i++
+    }
+    return -1
+}
+
+private fun isPrintableAscii(b: Byte): Boolean {
+    val c = b.toInt() and 0xFF
+    return c in 0x20..0x7E
+}
+
+private fun ByteArray.containsAscii(text: String): Boolean {
+    if (text.length < 3 || text.length > this.size) return false
+    val first = text[0].code.toByte()
+    val last = this.size - text.length
+    var i = 0
+    while (i <= last) {
+        if (this[i] == first) {
+            var matched = true
+            for (j in 1 until text.length) {
+                if (this[i + j] != text[j].code.toByte()) {
+                    matched = false
+                    break
+                }
+            }
+            if (matched) return true
+        }
+        i++
+    }
+    return false
+}
+
 private fun render(
     src: Bitmap,
     s: EditState,
@@ -4215,6 +4700,9 @@ private fun render(
     // 拖动时只算当前正在调的那一个细节项，其余细节等松手后的高清预览补
     if (s.denoise > 0.5f && (!quick || activeDetail == "降噪")) {
         blurInto(pixels, target.width, target.height, (s.denoise / 100f * 0.6f))
+    }
+    if (s.aiDenoise > 0.5f && (!quick || activeDetail == "AI 降噪")) {
+        bilateralInto(pixels, target.width, target.height, s.aiDenoise / 100f)
     }
     if (s.sharpen > 0.5f && (!quick || activeDetail == "锐化")) {
         unsharp(pixels, target.width, target.height, s.sharpen / 100f)
@@ -4513,6 +5001,7 @@ private fun buildGpuParams(s: EditState): GpuEditPipeline.Params {
         hslSatK = 1f + s.hslSat / 100f,
         hslLightK = s.hslLight / 100f * 0.5f,
         denoise = s.denoise / 100f,
+        aiDenoise = s.aiDenoise / 100f,
         sharpen = s.sharpen / 100f,
         clarity = s.clarity / 100f,
         grain = s.grain / 100f
@@ -4547,6 +5036,52 @@ private fun blurInto(px: IntArray, w: Int, h: Int, strength: Float) {
             val ng = (og0 * (1 - k) + (g / 9f) * k).toInt()
             val nb = (ob0 * (1 - k) + (b / 9f) * k).toInt()
             px[idx] = (src[idx] and 0xFF000000.toInt()) or (nr shl 16) or (ng shl 8) or nb
+        }
+    }
+}
+
+/**
+ * AI 降噪（CPU 兜底）：5×5 双边滤波。
+ *
+ * 和 [blurInto] 的 3×3 均值不同，这里的权重带一个「颜色差」项：
+ * 邻域像素跟中心差得越多，权重越小。所以平坦区照样被磨平，
+ * 边缘、发丝、文字这些高反差的地方不会被糊掉——这就是降噪该有的样子。
+ */
+private fun bilateralInto(px: IntArray, w: Int, h: Int, strength: Float) {
+    val k = strength.coerceIn(0f, 1f)
+    if (k <= 0.02f) return
+    val src = px.copyOf()
+    val mix = k * 0.92f
+    val sigma = 0.02f + k * 0.10f
+    val inv2s2 = 1f / (2f * sigma * sigma).coerceAtLeast(1e-5f)
+    for (y in 2 until h - 2) {
+        for (x in 2 until w - 2) {
+            val idx = y * w + x
+            val c = src[idx]
+            val cr = ((c shr 16) and 0xFF).toFloat()
+            val cg = ((c shr 8) and 0xFF).toFloat()
+            val cb = (c and 0xFF).toFloat()
+            var sr = 0f; var sg = 0f; var sb = 0f; var sw = 0f
+            for (dy in -2..2) {
+                for (dx in -2..2) {
+                    val s = src[(y + dy) * w + (x + dx)]
+                    val r = ((s shr 16) and 0xFF).toFloat()
+                    val g = ((s shr 8) and 0xFF).toFloat()
+                    val b = (s and 0xFF).toFloat()
+                    val spatial = kotlin.math.exp(-(dx * dx + dy * dy) / 4.5f)
+                    val dr = (r - cr) / 255f
+                    val dg = (g - cg) / 255f
+                    val db = (b - cb) / 255f
+                    val range = kotlin.math.exp(-(dr * dr + dg * dg + db * db) * inv2s2)
+                    val wgt = spatial * range
+                    sr += r * wgt; sg += g * wgt; sb += b * wgt; sw += wgt
+                }
+            }
+            if (sw <= 0f) continue
+            val nr = (cr + (sr / sw - cr) * mix).toInt().coerceIn(0, 255)
+            val ng = (cg + (sg / sw - cg) * mix).toInt().coerceIn(0, 255)
+            val nb = (cb + (sb / sw - cb) * mix).toInt().coerceIn(0, 255)
+            px[idx] = (c and 0xFF000000.toInt()) or (nr shl 16) or (ng shl 8) or nb
         }
     }
 }
